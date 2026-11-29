@@ -1,12 +1,11 @@
 use anyhow::{Context as _, Result, bail};
+use async_compression::futures::bufread::GzipDecoder;
+use async_tar::Archive;
 use async_trait::async_trait;
 use collections::HashMap;
 use futures::StreamExt;
+use github_releases::{GitHubLspBinaryVersion, latest_github_release};
 use gpui::{App, AsyncApp, Entity, Task};
-use http_client::{
-    github::{AssetKind, GitHubLspBinaryVersion, latest_github_release},
-    github_download::download_server_binary,
-};
 use language::{
     Buffer, ContextProvider, LanguageName, LanguageRegistry, LocalFile as _, LspAdapter,
     LspAdapterDelegate, LspInstaller, Toolchain,
@@ -17,7 +16,10 @@ use project::lsp_store::language_server_settings;
 use semver::Version;
 use serde_json::{Value, json};
 use settings::SettingsLocation;
-use smol::fs;
+use smol::{
+    fs::{self},
+    io::BufReader,
+};
 use std::{
     borrow::Cow,
     env::consts,
@@ -29,8 +31,8 @@ use std::{
 };
 use task::{TaskTemplate, TaskTemplates, VariableName};
 use util::{
-    ResultExt, fs::remove_matching, maybe, merge_json_value_into, paths::PathStyle,
-    rel_path::RelPath, union_json_value_into,
+    ResultExt, archive::extract_zip, fs::remove_matching, maybe, merge_json_value_into,
+    paths::PathStyle, rel_path::RelPath, union_json_value_into,
 };
 
 use crate::PackageJsonData;
@@ -335,6 +337,24 @@ impl LspAdapter for JsonLspAdapter {
     fn is_primary_zed_json_schema_adapter(&self) -> bool {
         true
     }
+
+    async fn process_completions(&self, items: &mut [lsp::CompletionItem]) {
+        unquote_filter_texts(items);
+    }
+}
+
+/// json-language-server quotes `filterText` (`"status_bar"`), or the label of items
+/// without one (`"dark"`), but the completion query never includes the opening
+/// quote, which skews fuzzy match scores.
+fn unquote_filter_texts(items: &mut [lsp::CompletionItem]) {
+    for item in items {
+        let filter_text = item.filter_text.as_deref().unwrap_or(&item.label);
+        if filter_text.starts_with('"')
+            && let Ok(unquoted) = serde_json::from_str::<String>(filter_text)
+        {
+            item.filter_text = Some(unquoted);
+        }
+    }
 }
 
 fn worktree_root(delegate: &Arc<dyn LspAdapterDelegate>, settings: Option<Value>) -> Option<Value> {
@@ -405,7 +425,80 @@ async fn get_cached_server_binary(
 mod tests {
     use serde_json::json;
 
-    use super::json_schema_proxy_settings;
+    use super::{json_schema_proxy_settings, unquote_filter_texts};
+
+    #[test]
+    fn test_unquote_filter_texts() {
+        let filter_texts = [
+            Some("\"status_bar\""),
+            Some("\"key with \\\"escaped\\\" quotes\""),
+            Some("true"),
+            Some("{}"),
+            Some("\"unterminated"),
+            None,
+        ];
+        let mut items = filter_texts
+            .iter()
+            .map(|filter_text| lsp::CompletionItem {
+                filter_text: filter_text.map(ToString::to_string),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+
+        unquote_filter_texts(&mut items);
+
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.filter_text.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                Some("status_bar"),
+                Some("key with \"escaped\" quotes"),
+                Some("true"),
+                Some("{}"),
+                Some("\"unterminated"),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_unquote_filter_texts_from_labels() {
+        let items = [
+            ("\"dark\"", None),
+            ("\"value with \\\"escaped\\\" quotes\"", None),
+            ("true", None),
+            ("{}", None),
+            ("\"truncated value...", None),
+            ("\"dark\"", Some("custom")),
+        ];
+        let mut items = items
+            .iter()
+            .map(|(label, filter_text)| lsp::CompletionItem {
+                label: label.to_string(),
+                filter_text: filter_text.map(ToString::to_string),
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+
+        unquote_filter_texts(&mut items);
+
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.filter_text.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                Some("dark"),
+                Some("value with \"escaped\" quotes"),
+                None,
+                None,
+                None,
+                Some("custom"),
+            ]
+        );
+    }
 
     #[test]
     fn test_json_schema_proxy_settings_includes_proxy() {
@@ -505,21 +598,18 @@ impl LspInstaller for NodeVersionAdapter {
             let destination_container_path =
                 container_dir.join(format!("{}-{}-tmp", Self::SERVER_NAME, version.name));
             if fs::metadata(&destination_path).await.is_err() {
-                let asset_kind = if version.url.ends_with(".zip") {
-                    AssetKind::Zip
+                let mut response = delegate
+                    .http_client()
+                    .get(&version.url, Default::default(), true)
+                    .await
+                    .context("downloading release")?;
+                if version.url.ends_with(".zip") {
+                    extract_zip(&destination_container_path, response.body_mut()).await?;
                 } else if version.url.ends_with(".tar.gz") {
-                    AssetKind::TarGz
-                } else {
-                    bail!("unsupported release asset {}", version.url);
-                };
-                download_server_binary(
-                    &*delegate.http_client(),
-                    &version.url,
-                    version.digest.as_deref(),
-                    &destination_container_path,
-                    asset_kind,
-                )
-                .await?;
+                    let decompressed_bytes = GzipDecoder::new(BufReader::new(response.body_mut()));
+                    let archive = Archive::new(decompressed_bytes);
+                    archive.unpack(&destination_container_path).await?;
+                }
 
                 fs::copy(
                     destination_container_path.join(format!(

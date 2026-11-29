@@ -1,21 +1,24 @@
 mod components;
 mod page_data;
+pub mod pages;
 
+use agent_skills::SkillIndex;
 use anyhow::{Context as _, Result};
+use cloud_api_types::OrganizationConfiguration;
 use editor::{Editor, EditorEvent};
 use futures::{StreamExt, channel::mpsc};
 use fuzzy::StringMatchCandidate;
 use gpui::{
-    Action, App, AsyncApp, ClipboardItem, DEFAULT_ADDITIONAL_WINDOW_SIZE, Div, Entity, FocusHandle,
-    Focusable, Global, KeyContext, ListState, ReadGlobal as _, Role, ScrollHandle, Stateful,
-    Subscription, Task, TitlebarOptions, UniformListScrollHandle, WeakEntity, Window, WindowBounds,
-    WindowHandle, WindowOptions, actions, div, list, point, prelude::*, px, uniform_list,
+    Action, App, AsyncApp, AvailableSpace, ClipboardItem, DEFAULT_ADDITIONAL_WINDOW_SIZE, Div,
+    Entity, FocusHandle, Focusable, Global, KeyContext, ListState, ReadGlobal as _, Role,
+    ScrollHandle, Stateful, Subscription, Task, TitlebarOptions, UniformListScrollHandle,
+    WeakEntity, Window, WindowBounds, WindowHandle, WindowOptions, actions, container_query, div,
+    list, point, prelude::*, px, uniform_list,
 };
-use i18n::{n, t};
 
 use language::Buffer;
 use platform_title_bar::PlatformTitleBar;
-use project::{Project, ProjectPath, Worktree, WorktreeId};
+use project::{DisableAiSettings, Project, ProjectPath, Worktree, WorktreeId};
 use release_channel::ReleaseChannel;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -25,9 +28,10 @@ use settings::{
 use std::{
     any::{Any, TypeId, type_name},
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     num::{NonZero, NonZeroU32},
     ops::Range,
+    path::PathBuf,
     rc::Rc,
     sync::{Arc, LazyLock, RwLock},
     time::Duration,
@@ -44,14 +48,19 @@ use workspace::{
     AppState, MultiWorkspace, OpenOptions, OpenVisible, Workspace, WorkspaceSettings,
     client_side_decorations,
 };
-use aaykra_actions::{
-    OpenProjectSettings, OpenSettings, OpenSettingsAt, OpenSettingsAtTarget, OpenSettingsPage,
+use zed_actions::{
+    AGENT_SKILLS_SETTINGS_PATH, OpenProjectSettings, OpenSettings, OpenSettingsAt,
+    OpenSettingsAtTarget, OpenSettingsPage,
 };
 
 use crate::components::{
     EnumVariantDropdown, NumberField, NumberFieldMode, NumberFieldType, SettingsInputField,
-    SettingsSectionHeader, font_picker, icon_theme_picker, setting_value_label,
+    SettingsSectionHeader, font_picker, icon_theme_picker, render_ollama_model_picker,
     text_field_a11y_state, theme_picker,
+};
+use crate::pages::{
+    CustomAgentForm, LlmProviderForm, McpServerForm, render_input_audio_device_dropdown,
+    render_output_audio_device_dropdown,
 };
 
 const NAVBAR_CONTAINER_TAB_INDEX: isize = 0;
@@ -105,6 +114,11 @@ struct FocusFile(pub u32);
 struct SettingField<T: 'static> {
     pick: fn(&SettingsContent) -> Option<&T>,
     write: fn(&mut SettingsContent, Option<T>, &App),
+    /// Tells us whether the setting is overridden by the currently selected
+    /// organization's settings. Takes the organization configuration and the
+    /// resolved settings value, and returns `Some(...)` if the organization
+    /// overrides the setting, otherwise `None`.
+    organization_override: Option<fn(&OrganizationConfiguration) -> Option<&T>>,
 
     /// A json-path-like string that gives a unique-ish string that identifies
     /// where in the JSON the setting is defined.
@@ -154,6 +168,7 @@ impl<T: 'static> SettingField<T> {
         SettingField {
             pick: |_| Some(&UnimplementedSettingField),
             write: |_, _, _| unreachable!(),
+            organization_override: None,
             json_path: self.json_path,
         }
     }
@@ -173,6 +188,8 @@ trait AnySettingField {
     ) -> Option<Box<dyn Fn(&mut Window, &mut App)>>;
 
     fn json_path(&self) -> Option<&'static str>;
+
+    fn is_overridden_by_organization(&self, cx: &App) -> bool;
 }
 
 impl<T: PartialEq + Clone + Send + Sync + 'static> AnySettingField for SettingField<T> {
@@ -231,9 +248,15 @@ impl<T: PartialEq + Clone + Send + Sync + 'static> AnySettingField for SettingFi
             } else {
                 None
             };
-            update_settings_file(current_file.clone(), window, cx, move |settings, app| {
-                (this.write)(settings, value_to_set, app);
-            })
+            update_settings_file(
+                current_file.clone(),
+                None,
+                window,
+                cx,
+                move |settings, app| {
+                    (this.write)(settings, value_to_set, app);
+                },
+            )
             // todo(settings_ui): Don't log err
             .log_err();
         }));
@@ -241,6 +264,19 @@ impl<T: PartialEq + Clone + Send + Sync + 'static> AnySettingField for SettingFi
 
     fn json_path(&self) -> Option<&'static str> {
         self.json_path
+    }
+
+    fn is_overridden_by_organization(&self, cx: &App) -> bool {
+        let Some(org_override) = self.organization_override else {
+            return false;
+        };
+
+        let user_store = AppState::global(cx).user_store.read(cx);
+        let Some(org_config) = user_store.current_organization_configuration() else {
+            return false;
+        };
+
+        (org_override)(&org_config).is_some()
     }
 }
 
@@ -264,31 +300,19 @@ struct SettingFieldRenderer {
             >,
         >,
     >,
-    #[cfg(test)]
-    dropdown_labels: Vec<(&'static str, &'static [&'static str])>,
 }
 
 impl Global for SettingFieldRenderer {}
 
 impl SettingFieldRenderer {
-    fn add_dropdown_renderer<T>(&mut self) -> &mut Self
-    where
-        T: strum::VariantArray + strum::VariantNames + Copy + PartialEq + Send + Sync + 'static,
-    {
-        #[cfg(test)]
-        self.dropdown_labels
-            .push((type_name::<T>(), <T as strum::VariantNames>::VARIANTS));
-        self.add_basic_renderer::<T>(render_dropdown)
-    }
-
     fn add_basic_renderer<T: 'static>(
         &mut self,
         render_control: impl Fn(
             SettingField<T>,
             SettingsUiFile,
             Option<&SettingsFieldMetadata>,
-            SharedString,
-            SharedString,
+            &'static str,
+            &'static str,
             &mut Window,
             &mut App,
         ) -> AnyElement
@@ -307,8 +331,8 @@ impl SettingFieldRenderer {
                     field,
                     settings_file.clone(),
                     metadata,
-                    i18n::translate(item.title),
-                    i18n::translate(item.description),
+                    item.title,
+                    item.description,
                     window,
                     cx,
                 );
@@ -432,6 +456,13 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &OpenSettings, cx| {
         open_settings_editor(None, None, None, cx);
     });
+    cx.on_action(|_: &zed_actions::assistant::OpenSkillCreator, cx| {
+        open_skill_creator(pages::SkillCreatorOpenMode::Form, None, cx);
+    });
+    cx.on_action(|_: &zed_actions::assistant::CreateSkillFromUrl, cx| {
+        let initial_url = pages::skill_url_from_clipboard(cx);
+        open_skill_creator(pages::SkillCreatorOpenMode::Url { initial_url }, None, cx);
+    });
 
     cx.observe_new(|workspace: &mut workspace::Workspace, _, _| {
         workspace
@@ -470,7 +501,24 @@ pub fn init(cx: &mut App) {
                             .then_some(tree.read(cx).id())
                     });
                 open_settings_editor(None, target_worktree_id, window_handle, cx);
-            });
+            })
+            .register_action(
+                |_, _: &zed_actions::assistant::OpenSkillCreator, window, cx| {
+                    let window_handle = window.window_handle().downcast::<MultiWorkspace>();
+                    open_skill_creator(pages::SkillCreatorOpenMode::Form, window_handle, cx);
+                },
+            )
+            .register_action(
+                |_, _: &zed_actions::assistant::CreateSkillFromUrl, window, cx| {
+                    let window_handle = window.window_handle().downcast::<MultiWorkspace>();
+                    let initial_url = pages::skill_url_from_clipboard(cx);
+                    open_skill_creator(
+                        pages::SkillCreatorOpenMode::Url { initial_url },
+                        window_handle,
+                        cx,
+                    );
+                },
+            );
     })
     .detach();
 }
@@ -483,12 +531,12 @@ fn init_renderers(cx: &mut App) {
                     settings_window,
                     item,
                     settings_file,
-                    Button::new("open-in-settings-file", t!("Edit in settings.json"))
+                    Button::new("open-in-settings-file", "Edit in settings.json")
                         .style(ButtonStyle::Outlined)
                         .size(ButtonSize::Medium)
                         .tab_index(0_isize)
                         .tooltip(Tooltip::for_action_title_in(
-                            t!("Edit in settings.json"),
+                            "Edit in settings.json",
                             &OpenCurrentFile,
                             &settings_window.focus_handle,
                         ))
@@ -505,67 +553,69 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<String>(render_text_field)
         .add_basic_renderer::<SharedString>(render_text_field)
         .add_basic_renderer::<settings::SaturatingBool>(render_toggle_button)
-        .add_dropdown_renderer::<settings::CursorShape>()
-        .add_dropdown_renderer::<settings::RestoreOnStartupBehavior>()
-        .add_dropdown_renderer::<settings::BottomDockLayout>()
-        .add_dropdown_renderer::<settings::ActivityBarPosition>()
-        .add_dropdown_renderer::<settings::OnLastWindowClosed>()
-        .add_dropdown_renderer::<settings::CliDefaultOpenBehavior>()
-        .add_dropdown_renderer::<settings::DefaultOpenBehavior>()
-        .add_dropdown_renderer::<settings::CloseWindowWhenNoItems>()
-        .add_dropdown_renderer::<settings::TextRenderingMode>()
+        .add_basic_renderer::<settings::CursorShape>(render_dropdown)
+        .add_basic_renderer::<settings::RestoreOnStartupBehavior>(render_dropdown)
+        .add_basic_renderer::<settings::OnNewWindow>(render_dropdown)
+        .add_basic_renderer::<settings::BottomDockLayout>(render_dropdown)
+        .add_basic_renderer::<settings::OnLastWindowClosed>(render_dropdown)
+        .add_basic_renderer::<settings::CliDefaultOpenBehavior>(render_dropdown)
+        .add_basic_renderer::<settings::DefaultOpenBehavior>(render_dropdown)
+        .add_basic_renderer::<settings::CloseWindowWhenNoItems>(render_dropdown)
+        .add_basic_renderer::<settings::TextRenderingMode>(render_dropdown)
         .add_basic_renderer::<settings::FontFamilyName>(render_font_picker)
-        .add_dropdown_renderer::<settings::BaseKeymapContent>()
-        .add_dropdown_renderer::<settings::UiLanguage>()
-        .add_dropdown_renderer::<settings::MultiCursorModifier>()
-        .add_dropdown_renderer::<settings::HideMouseMode>()
-        .add_dropdown_renderer::<settings::ReduceMotionMode>()
-        .add_dropdown_renderer::<settings::CurrentLineHighlight>()
-        .add_dropdown_renderer::<settings::ShowWhitespaceSetting>()
-        .add_dropdown_renderer::<settings::SoftWrap>()
-        .add_dropdown_renderer::<settings::AutoIndentMode>()
-        .add_dropdown_renderer::<settings::ScrollBeyondLastLine>()
-        .add_dropdown_renderer::<settings::SnippetSortOrder>()
-        .add_dropdown_renderer::<settings::ClosePosition>()
-        .add_dropdown_renderer::<settings::DockSide>()
-        .add_dropdown_renderer::<settings::TerminalDockPosition>()
-        .add_dropdown_renderer::<settings::DockPosition>()
-        .add_dropdown_renderer::<settings::GitGutterSetting>()
-        .add_dropdown_renderer::<settings::GitHunkStyleSetting>()
-        .add_dropdown_renderer::<settings::GitDiffBaseSetting>()
-        .add_dropdown_renderer::<settings::GitPathStyle>()
-        .add_dropdown_renderer::<settings::GitGraphDateFormat>()
-        .add_dropdown_renderer::<settings::InlineBlameLocation>()
-        .add_dropdown_renderer::<settings::DiagnosticSeverityContent>()
-        .add_dropdown_renderer::<settings::SeedQuerySetting>()
-        .add_dropdown_renderer::<settings::DoubleClickInMultibuffer>()
-        .add_dropdown_renderer::<settings::GoToDefinitionFallback>()
-        .add_dropdown_renderer::<settings::GoToDefinitionScrollStrategy>()
-        .add_dropdown_renderer::<settings::OpenResultsIn>()
-        .add_dropdown_renderer::<settings::ActivateOnClose>()
-        .add_dropdown_renderer::<settings::ShowDiagnostics>()
-        .add_dropdown_renderer::<settings::ShowCloseButton>()
-        .add_dropdown_renderer::<settings::FolderIndicator>()
-        .add_dropdown_renderer::<settings::ProjectPanelEntrySpacing>()
-        .add_dropdown_renderer::<settings::ProjectPanelSortMode>()
-        .add_dropdown_renderer::<settings::ProjectPanelSortOrder>()
-        .add_dropdown_renderer::<settings::ProjectPanelOpenMode>()
-        .add_dropdown_renderer::<settings::AgentChatAgent>()
-        .add_dropdown_renderer::<settings::RewrapBehavior>()
-        .add_dropdown_renderer::<settings::FormatOnSave>()
-        .add_dropdown_renderer::<settings::LineEndingSetting>()
-        .add_dropdown_renderer::<settings::IndentGuideColoring>()
-        .add_dropdown_renderer::<settings::IndentGuideBackgroundColoring>()
-        .add_dropdown_renderer::<settings::ShowDiagnostics>()
-        .add_dropdown_renderer::<settings::WordsCompletionMode>()
-        .add_dropdown_renderer::<settings::LspInsertMode>()
-        .add_dropdown_renderer::<settings::CompletionDetailAlignment>()
-        .add_dropdown_renderer::<settings::CompletionMenuItemKind>()
-        .add_dropdown_renderer::<settings::DiffViewStyle>()
-        .add_dropdown_renderer::<settings::AlternateScroll>()
-        .add_dropdown_renderer::<settings::TerminalBlink>()
-        .add_dropdown_renderer::<settings::CursorShapeContent>()
+        .add_basic_renderer::<settings::BaseKeymapContent>(render_dropdown)
+        .add_basic_renderer::<settings::MultiCursorModifier>(render_dropdown)
+        .add_basic_renderer::<settings::HideMouseMode>(render_dropdown)
+        .add_basic_renderer::<settings::ReduceMotionMode>(render_dropdown)
+        .add_basic_renderer::<settings::CurrentLineHighlight>(render_dropdown)
+        .add_basic_renderer::<settings::ShowWhitespaceSetting>(render_dropdown)
+        .add_basic_renderer::<settings::SoftWrap>(render_dropdown)
+        .add_basic_renderer::<settings::SoftWrapIndent>(render_dropdown)
+        .add_basic_renderer::<settings::AutoIndentMode>(render_dropdown)
+        .add_basic_renderer::<settings::ScrollBeyondLastLine>(render_dropdown)
+        .add_basic_renderer::<settings::SnippetSortOrder>(render_dropdown)
+        .add_basic_renderer::<settings::ClosePosition>(render_dropdown)
+        .add_basic_renderer::<settings::DockSide>(render_dropdown)
+        .add_basic_renderer::<settings::TerminalDockPosition>(render_dropdown)
+        .add_basic_renderer::<settings::DockPosition>(render_dropdown)
+        .add_basic_renderer::<settings::SidebarDockPosition>(render_dropdown)
+        .add_basic_renderer::<settings::GitGutterSetting>(render_dropdown)
+        .add_basic_renderer::<settings::GitDateStyle>(render_dropdown)
+        .add_basic_renderer::<settings::GitHunkStyleSetting>(render_dropdown)
+        .add_basic_renderer::<settings::GitDiffBaseSetting>(render_dropdown)
+        .add_basic_renderer::<settings::GitPathStyle>(render_dropdown)
+        .add_basic_renderer::<settings::InlineBlameLocation>(render_dropdown)
+        .add_basic_renderer::<settings::DiagnosticSeverityContent>(render_dropdown)
+        .add_basic_renderer::<settings::SeedQuerySetting>(render_dropdown)
+        .add_basic_renderer::<settings::DoubleClickInMultibuffer>(render_dropdown)
+        .add_basic_renderer::<settings::GoToDefinitionFallback>(render_dropdown)
+        .add_basic_renderer::<settings::GoToDefinitionScrollStrategy>(render_dropdown)
+        .add_basic_renderer::<settings::OpenResultsIn>(render_dropdown)
+        .add_basic_renderer::<settings::ActivateOnClose>(render_dropdown)
+        .add_basic_renderer::<settings::ShowDiagnostics>(render_dropdown)
+        .add_basic_renderer::<settings::ShowCloseButton>(render_dropdown)
+        .add_basic_renderer::<settings::FolderIndicator>(render_dropdown)
+        .add_basic_renderer::<settings::ProjectPanelEntrySpacing>(render_dropdown)
+        .add_basic_renderer::<settings::ProjectPanelSortMode>(render_dropdown)
+        .add_basic_renderer::<settings::ProjectPanelSortOrder>(render_dropdown)
+        .add_basic_renderer::<settings::RewrapBehavior>(render_dropdown)
+        .add_basic_renderer::<settings::FormatOnSave>(render_dropdown)
+        .add_basic_renderer::<settings::LineEndingSetting>(render_dropdown)
+        .add_basic_renderer::<settings::IndentGuideColoring>(render_dropdown)
+        .add_basic_renderer::<settings::IndentGuideBackgroundColoring>(render_dropdown)
+        .add_basic_renderer::<settings::ShowDiagnostics>(render_dropdown)
+        .add_basic_renderer::<settings::WordsCompletionMode>(render_dropdown)
+        .add_basic_renderer::<settings::LspInsertMode>(render_dropdown)
+        .add_basic_renderer::<settings::CompletionDetailAlignment>(render_dropdown)
+        .add_basic_renderer::<settings::CompletionMenuItemKind>(render_dropdown)
+        .add_basic_renderer::<settings::DiffViewStyle>(render_dropdown)
+        .add_basic_renderer::<settings::AlternateScroll>(render_dropdown)
+        .add_basic_renderer::<settings::TerminalBlink>(render_dropdown)
+        .add_basic_renderer::<settings::CursorShapeContent>(render_dropdown)
+        .add_basic_renderer::<settings::EditPredictionPromptFormatContent>(render_dropdown)
+        .add_basic_renderer::<settings::EditPredictionDataCollectionChoice>(render_dropdown)
         .add_basic_renderer::<f32>(render_editable_number_field)
+        .add_basic_renderer::<settings::AutoCompactThreshold>(render_text_field)
         .add_basic_renderer::<u32>(render_editable_number_field)
         .add_basic_renderer::<u64>(render_editable_number_field)
         .add_basic_renderer::<usize>(render_editable_number_field)
@@ -573,63 +623,63 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<NonZeroU32>(render_editable_number_field)
         .add_basic_renderer::<settings::CodeFade>(render_editable_number_field)
         .add_basic_renderer::<settings::DelayMs>(render_editable_number_field)
-        .add_basic_renderer::<settings::ContextTokens>(render_editable_number_field)
         .add_basic_renderer::<settings::FontWeightContent>(render_editable_number_field)
         .add_basic_renderer::<settings::PixelSetting>(render_editable_number_field)
-        .add_basic_renderer::<settings::ActivityBarIconSize>(render_activity_bar_icon_size)
         .add_basic_renderer::<settings::CenteredPaddingSettings>(render_editable_number_field)
         .add_basic_renderer::<settings::InactiveOpacity>(render_editable_number_field)
         .add_basic_renderer::<settings::MinimumContrast>(render_editable_number_field)
-        .add_dropdown_renderer::<settings::ShowScrollbar>()
-        .add_dropdown_renderer::<settings::ScrollbarDiagnostics>()
-        .add_dropdown_renderer::<settings::ShowMinimap>()
-        .add_dropdown_renderer::<settings::DisplayIn>()
-        .add_dropdown_renderer::<settings::MinimapThumb>()
-        .add_dropdown_renderer::<settings::MinimapThumbBorder>()
-        .add_dropdown_renderer::<settings::SteppingGranularity>()
-        .add_dropdown_renderer::<settings::ImageFileSizeUnit>()
-        .add_dropdown_renderer::<settings::AgentChatSendKey>()
-        .add_dropdown_renderer::<settings::AgentChatModelPickerLayout>()
-        .add_dropdown_renderer::<settings::AgentChatWhileWorking>()
-        .add_dropdown_renderer::<settings::AgentChatDefaultEffort>()
-        .add_dropdown_renderer::<settings::ClaudeCodePermissionDefault>()
-        .add_dropdown_renderer::<settings::CodexPermissionDefault>()
-        .add_dropdown_renderer::<settings::OpencodePermissionDefault>()
-        .add_dropdown_renderer::<settings::AntigravityPermissionDefault>()
-        .add_dropdown_renderer::<settings::StatusStyle>()
-        .add_dropdown_renderer::<settings::GitPanelClickBehavior>()
-        .add_dropdown_renderer::<settings::GitPanelHistoryStyle>()
-        .add_dropdown_renderer::<settings::GitPanelSortBy>()
-        .add_dropdown_renderer::<settings::GitPanelGroupBy>()
-        .add_dropdown_renderer::<settings::EncodingDisplayOptions>()
-        .add_dropdown_renderer::<settings::PaneSplitDirectionHorizontal>()
-        .add_dropdown_renderer::<settings::PaneSplitDirectionVertical>()
-        .add_dropdown_renderer::<settings::PaneSplitDirectionVertical>()
-        .add_dropdown_renderer::<settings::CodeLens>()
-        .add_dropdown_renderer::<settings::DocumentColorsRenderMode>()
-        .add_dropdown_renderer::<settings::ThemeSelectionDiscriminants>()
-        .add_dropdown_renderer::<settings::ThemeAppearanceMode>()
+        .add_basic_renderer::<settings::ShowScrollbar>(render_dropdown)
+        .add_basic_renderer::<settings::ScrollbarDiagnostics>(render_dropdown)
+        .add_basic_renderer::<settings::ShowMinimap>(render_dropdown)
+        .add_basic_renderer::<settings::DisplayIn>(render_dropdown)
+        .add_basic_renderer::<settings::MinimapThumb>(render_dropdown)
+        .add_basic_renderer::<settings::MinimapThumbBorder>(render_dropdown)
+        .add_basic_renderer::<settings::ModeContent>(render_dropdown)
+        .add_basic_renderer::<settings::UseSystemClipboard>(render_dropdown)
+        .add_basic_renderer::<settings::VimInsertModeCursorShape>(render_dropdown)
+        .add_basic_renderer::<settings::SteppingGranularity>(render_dropdown)
+        .add_basic_renderer::<settings::NotifyWhenAgentWaiting>(render_dropdown)
+        .add_basic_renderer::<settings::PlaySoundWhenAgentDone>(render_dropdown)
+        .add_basic_renderer::<settings::ThinkingBlockDisplay>(render_dropdown)
+        .add_basic_renderer::<settings::ImageFileSizeUnit>(render_dropdown)
+        .add_basic_renderer::<settings::StatusStyle>(render_dropdown)
+        .add_basic_renderer::<settings::GitPanelClickBehavior>(render_dropdown)
+        .add_basic_renderer::<settings::GitPanelSortBy>(render_dropdown)
+        .add_basic_renderer::<settings::GitPanelGroupBy>(render_dropdown)
+        .add_basic_renderer::<settings::GitPanelCommitEditor>(render_dropdown)
+        .add_basic_renderer::<settings::EncodingDisplayOptions>(render_dropdown)
+        .add_basic_renderer::<settings::PaneSplitDirectionHorizontal>(render_dropdown)
+        .add_basic_renderer::<settings::PaneSplitDirectionVertical>(render_dropdown)
+        .add_basic_renderer::<settings::PaneSplitDirectionVertical>(render_dropdown)
+        .add_basic_renderer::<settings::CodeLens>(render_dropdown)
+        .add_basic_renderer::<settings::DocumentColorsRenderMode>(render_dropdown)
+        .add_basic_renderer::<settings::ThemeSelectionDiscriminants>(render_dropdown)
+        .add_basic_renderer::<settings::ThemeAppearanceMode>(render_dropdown)
         .add_basic_renderer::<settings::ThemeName>(render_theme_picker)
-        .add_dropdown_renderer::<settings::IconThemeSelectionDiscriminants>()
+        .add_basic_renderer::<settings::IconThemeSelectionDiscriminants>(render_dropdown)
         .add_basic_renderer::<settings::IconThemeName>(render_icon_theme_picker)
-        .add_dropdown_renderer::<settings::BufferLineHeightDiscriminants>()
-        .add_dropdown_renderer::<settings::GitGutterWidthDiscriminants>()
-        .add_dropdown_renderer::<settings::ProjectPanelTitleTooltipDelayDiscriminants>()
-        .add_dropdown_renderer::<settings::AutosaveSettingDiscriminants>()
-        .add_dropdown_renderer::<settings::WorkingDirectoryDiscriminants>()
-        .add_dropdown_renderer::<settings::IncludeIgnoredContent>()
-        .add_dropdown_renderer::<settings::ShowIndentGuides>()
-        .add_dropdown_renderer::<settings::ShellDiscriminants>()
-        .add_dropdown_renderer::<settings::RelativeLineNumbers>()
-        .add_dropdown_renderer::<settings::WindowDecorations>()
-        .add_dropdown_renderer::<settings::FullscreenMode>()
-        .add_dropdown_renderer::<settings::WindowButtonLayoutContentDiscriminants>()
-        .add_dropdown_renderer::<settings::ScanSymlinksSetting>()
+        .add_basic_renderer::<settings::BufferLineHeightDiscriminants>(render_dropdown)
+        .add_basic_renderer::<settings::GitGutterWidthDiscriminants>(render_dropdown)
+        .add_basic_renderer::<settings::ProjectPanelTitleTooltipDelayDiscriminants>(render_dropdown)
+        .add_basic_renderer::<settings::AutosaveSettingDiscriminants>(render_dropdown)
+        .add_basic_renderer::<settings::WorkingDirectoryDiscriminants>(render_dropdown)
+        .add_basic_renderer::<settings::IncludeIgnoredContent>(render_dropdown)
+        .add_basic_renderer::<settings::ShowIndentGuides>(render_dropdown)
+        .add_basic_renderer::<settings::ShellDiscriminants>(render_dropdown)
+        .add_basic_renderer::<settings::EditPredictionsMode>(render_dropdown)
+        .add_basic_renderer::<settings::RelativeLineNumbers>(render_dropdown)
+        .add_basic_renderer::<settings::WindowDecorations>(render_dropdown)
+        .add_basic_renderer::<settings::FullscreenMode>(render_dropdown)
+        .add_basic_renderer::<settings::WindowButtonLayoutContentDiscriminants>(render_dropdown)
+        .add_basic_renderer::<settings::ScanSymlinksSetting>(render_dropdown)
         .add_basic_renderer::<settings::FontSize>(render_editable_number_field)
-        .add_dropdown_renderer::<settings::SemanticTokens>()
-        .add_dropdown_renderer::<settings::DocumentFoldingRanges>()
-        .add_dropdown_renderer::<settings::DocumentSymbols>()
-        .add_dropdown_renderer::<settings::TerminalBell>()
+        .add_basic_renderer::<settings::OllamaModelName>(render_ollama_model_picker)
+        .add_basic_renderer::<settings::SemanticTokens>(render_dropdown)
+        .add_basic_renderer::<settings::DocumentFoldingRanges>(render_dropdown)
+        .add_basic_renderer::<settings::DocumentSymbols>(render_dropdown)
+        .add_basic_renderer::<settings::AudioInputDeviceName>(render_input_audio_device_dropdown)
+        .add_basic_renderer::<settings::AudioOutputDeviceName>(render_output_audio_device_dropdown)
+        .add_basic_renderer::<settings::TerminalBell>(render_dropdown)
         // please semicolon stay on next line
         ;
 }
@@ -767,7 +817,7 @@ fn open_settings_editor_at_target(
                 && let SettingsPageItem::SubPageLink(link) = item
                 && let SettingsPageItem::SectionHeader(header) = page.items[header_index]
             {
-                settings_window.push_sub_page(link.clone(), i18n::translate(header), window, cx);
+                settings_window.push_sub_page(link.clone(), SharedString::from(header), window, cx);
             }
         }
 
@@ -787,11 +837,23 @@ fn open_settings_editor_at_target(
     });
 }
 
+pub fn open_skill_creator(
+    open_mode: pages::SkillCreatorOpenMode,
+    workspace_handle: Option<WindowHandle<MultiWorkspace>>,
+    cx: &mut App,
+) {
+    open_settings_editor_with(workspace_handle, cx, |settings_window, window, cx| {
+        settings_window.navigate_to_skill_creator(open_mode, window, cx);
+    });
+}
+
 fn open_settings_editor_with(
     workspace_handle: Option<WindowHandle<MultiWorkspace>>,
     cx: &mut App,
     callback: impl FnOnce(&mut SettingsWindow, &mut Window, &mut Context<SettingsWindow>) + 'static,
 ) {
+    telemetry::event!("Settings Viewed");
+
     let existing_window = cx
         .windows()
         .into_iter()
@@ -833,7 +895,7 @@ fn open_settings_editor_with(
         cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
-                    title: Some(t!("Aaykra \u{2014} Settings")),
+                    title: Some("Zed — Settings".into()),
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(12.0), px(12.0))),
                 }),
@@ -911,7 +973,6 @@ pub struct SettingsWindow {
     /// or by the current file
     navbar_focus_subscriptions: Vec<gpui::Subscription>,
     filter_table: Vec<Vec<bool>>,
-    pages_with_feature_off: Vec<&'static str>,
     has_query: bool,
     content_handles: Vec<Vec<Entity<NonFocusableHandle>>>,
     focus_handle: FocusHandle,
@@ -920,176 +981,50 @@ pub struct SettingsWindow {
     files_focus_handle: FocusHandle,
     search_index: Option<Arc<SearchIndex>>,
     list_state: ListState,
+    bottom_spacer_height: Pixels,
+    shown_errors: HashSet<String>,
+    pub(crate) hidden_deleted_skill_directory_paths: HashSet<PathBuf>,
     pub(crate) regex_validation_error: Option<String>,
+    pub(crate) sandbox_host_validation_error: Option<String>,
     last_copied_link_path: Option<&'static str>,
+    /// Cached configuration views per provider, created lazily.
+    pub(crate) provider_configuration_views:
+        HashMap<language_model::LanguageModelProviderId, gpui::AnyView>,
+    /// The provider whose configuration sub-page is currently open, if any.
+    pub(crate) configuring_provider: Option<language_model::LanguageModelProviderId>,
+    /// Directory path of the skill whose share link was most recently copied,
+    /// used to show a transient "copied" checkmark on its share button.
+    pub(crate) last_copied_skill_directory_path: Option<PathBuf>,
+    /// State for the active "add OpenAI/Anthropic-compatible provider" form sub-page, if open.
+    pub(crate) llm_provider_form: Option<LlmProviderForm>,
+    /// Stable focus handle for the LLM "Add Provider" button, so it can show a
+    /// focus ring when the page auto-focuses it on open (which happens via mouse,
+    /// where `focus_visible` styling would otherwise be suppressed).
+    pub(crate) llm_provider_add_focus_handle: FocusHandle,
+    /// State for the active "add/edit custom MCP server" form sub-page, if open.
+    pub(crate) mcp_server_form: Option<McpServerForm>,
+    /// Stable focus handle for the MCP "Add Server" button, so it can show a
+    /// focus ring when the page auto-focuses it on open (which happens via mouse,
+    /// where `focus_visible` styling would otherwise be suppressed).
+    pub(crate) mcp_add_server_focus_handle: FocusHandle,
+    /// State for the active "add/edit custom external agent" form sub-page, if open.
+    pub(crate) custom_agent_form: Option<CustomAgentForm>,
+    /// Stable focus handle for the external agents "Add Agent" button, so it can
+    /// show a focus ring when the page auto-focuses it on open (which happens via
+    /// mouse, where `focus_visible` styling would otherwise be suppressed).
+    pub(crate) external_agent_add_focus_handle: FocusHandle,
+    skill_creator_page: Option<(Entity<pages::SkillCreatorPage>, Subscription)>,
 }
 
 struct SearchDocument {
     id: usize,
     words: Vec<String>,
-    translated_text: String,
 }
 
 struct SearchIndex {
-    language: i18n::Language,
     documents: Vec<SearchDocument>,
     fuzzy_match_candidates: Vec<StringMatchCandidate>,
     key_lut: Vec<SearchKeyLUTEntry>,
-}
-
-impl SearchDocument {
-    fn matches(&self, query_words: &[&str]) -> bool {
-        query_words.iter().all(|query_word| {
-            self.words.iter().any(|word| word.starts_with(query_word))
-                || translation_matches_query_word(&self.translated_text, query_word)
-        })
-    }
-}
-
-fn translation_matches_query_word(translation: &str, query_word: &str) -> bool {
-    if query_word.is_ascii() {
-        translation
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|word| word.starts_with(query_word))
-    } else {
-        translation.contains(query_word)
-    }
-}
-
-impl SearchIndex {
-    fn new(pages: &[SettingsPage]) -> Self {
-        fn split_into_words(parts: &[&str]) -> Vec<String> {
-            parts
-                .iter()
-                .flat_map(|s| {
-                    s.split(|c: char| !c.is_alphanumeric())
-                        .filter(|w| !w.is_empty())
-                        .map(|w| w.to_lowercase())
-                })
-                .collect()
-        }
-
-        fn translated_text(parts: &[&str]) -> String {
-            parts
-                .iter()
-                .filter_map(|part| i18n::lookup(part))
-                .map(|translation| translation.to_lowercase())
-                .collect::<Vec<_>>()
-                .join(" ")
-        }
-
-        let mut key_lut: Vec<SearchKeyLUTEntry> = vec![];
-        let mut documents: Vec<SearchDocument> = Vec::default();
-        let mut fuzzy_match_candidates = Vec::default();
-
-        fn push_candidates(
-            fuzzy_match_candidates: &mut Vec<StringMatchCandidate>,
-            key_index: usize,
-            input: &str,
-        ) {
-            for word in input.split_ascii_whitespace() {
-                fuzzy_match_candidates.push(StringMatchCandidate::new(key_index, word));
-            }
-        }
-
-        // PERF: We are currently searching all items even in project files
-        // where many settings are filtered out, using the logic in filter_matches_to_file
-        // we could only search relevant items based on the current file
-        for (page_index, page) in pages.iter().enumerate() {
-            let mut header_index = 0;
-            let mut header_str = "";
-            for (item_index, item) in page.items.iter().enumerate() {
-                let key_index = key_lut.len();
-                let mut json_path = None;
-                match item {
-                    SettingsPageItem::DynamicItem(DynamicItem {
-                        discriminant: item, ..
-                    })
-                    | SettingsPageItem::SettingItem(item) => {
-                        json_path = item
-                            .field
-                            .json_path()
-                            .map(|path| path.trim_end_matches('$'));
-                        let parts = [page.title, header_str, item.title, item.description];
-                        documents.push(SearchDocument {
-                            id: key_index,
-                            words: split_into_words(&parts),
-                            translated_text: translated_text(&parts),
-                        });
-                        push_candidates(&mut fuzzy_match_candidates, key_index, item.title);
-                        push_candidates(&mut fuzzy_match_candidates, key_index, item.description);
-                        for text in [item.title, item.description] {
-                            if let Some(translation) = i18n::lookup(text) {
-                                push_candidates(
-                                    &mut fuzzy_match_candidates,
-                                    key_index,
-                                    &translation,
-                                );
-                            }
-                        }
-                    }
-                    SettingsPageItem::SectionHeader(header) => {
-                        documents.push(SearchDocument {
-                            id: key_index,
-                            words: split_into_words(&[header]),
-                            translated_text: translated_text(&[header]),
-                        });
-                        push_candidates(&mut fuzzy_match_candidates, key_index, header);
-                        header_index = item_index;
-                        header_str = *header;
-                    }
-                    SettingsPageItem::SubPageLink(sub_page_link) => {
-                        json_path = sub_page_link.json_path;
-                        let mut parts = vec![page.title, header_str, sub_page_link.title.as_ref()];
-                        parts.extend(sub_page_link.search_aliases);
-                        documents.push(SearchDocument {
-                            id: key_index,
-                            words: split_into_words(&parts),
-                            translated_text: translated_text(&[page.title, header_str]),
-                        });
-                        push_candidates(
-                            &mut fuzzy_match_candidates,
-                            key_index,
-                            sub_page_link.title.as_ref(),
-                        );
-                        for alias in sub_page_link.search_aliases {
-                            push_candidates(&mut fuzzy_match_candidates, key_index, alias);
-                        }
-                    }
-                    SettingsPageItem::ActionLink(action_link) => {
-                        let mut parts = vec![page.title, header_str, action_link.title];
-                        parts.extend(action_link.description);
-                        documents.push(SearchDocument {
-                            id: key_index,
-                            words: split_into_words(&parts),
-                            translated_text: translated_text(&parts),
-                        });
-                        push_candidates(&mut fuzzy_match_candidates, key_index, action_link.title);
-                    }
-                }
-                push_candidates(&mut fuzzy_match_candidates, key_index, page.title);
-                push_candidates(&mut fuzzy_match_candidates, key_index, header_str);
-                for text in [page.title, header_str] {
-                    if let Some(translation) = i18n::lookup(text) {
-                        push_candidates(&mut fuzzy_match_candidates, key_index, &translation);
-                    }
-                }
-
-                key_lut.push(SearchKeyLUTEntry {
-                    page_index,
-                    header_index,
-                    item_index,
-                    json_path,
-                });
-            }
-        }
-        Self {
-            language: i18n::language(),
-            documents,
-            key_lut,
-            fuzzy_match_candidates,
-        }
-    }
 }
 
 struct SearchKeyLUTEntry {
@@ -1266,7 +1201,7 @@ impl SettingsPageItem {
 
         match self {
             SettingsPageItem::SectionHeader(header) => {
-                SettingsSectionHeader::new(i18n::translate(header)).into_any_element()
+                SettingsSectionHeader::new(SharedString::new_static(header)).into_any_element()
             }
             SettingsPageItem::SettingItem(setting_item) => {
                 let (field_with_padding, _) =
@@ -1309,9 +1244,9 @@ impl SettingsPageItem {
                         .child(
                             Button::new(
                                 ("sub-page".into(), sub_page_link.title.clone()),
-                                t!("Configure"),
+                                "Configure",
                             )
-                            .aria_label(t!("Configure {name}", name = sub_page_link.title))
+                            .aria_label(format!("Configure {}", sub_page_link.title))
                             .tab_index(0_isize)
                             .end_icon(
                                 Icon::new(IconName::ChevronRight)
@@ -1334,7 +1269,7 @@ impl SettingsPageItem {
                                                 .take(item_index)
                                                 .rev()
                                                 .find_map(|item| {
-                                                    item.header_text().map(i18n::translate)
+                                                    item.header_text().map(SharedString::new_static)
                                                 })
                                         });
 
@@ -1420,7 +1355,7 @@ impl SettingsPageItem {
                 .px_8()
                 .child(
                     h_flex()
-                        .id(action_link.title)
+                        .id(action_link.title.clone())
                         .w_full()
                         .min_w_0()
                         .justify_between()
@@ -1430,22 +1365,22 @@ impl SettingsPageItem {
                                 .relative()
                                 .w_full()
                                 .max_w_1_2()
-                                .child(Label::new(i18n::translate(action_link.title)))
-                                .when_some(action_link.description, |this, description| {
-                                    this.child(
-                                        Label::new(i18n::translate(description))
-                                            .size(LabelSize::Small)
-                                            .color(Color::Muted),
-                                    )
-                                }),
+                                .child(Label::new(action_link.title.clone()))
+                                .when_some(
+                                    action_link.description.as_ref(),
+                                    |this, description| {
+                                        this.child(
+                                            Label::new(description.clone())
+                                                .size(LabelSize::Small)
+                                                .color(Color::Muted),
+                                        )
+                                    },
+                                ),
                         )
                         .child(
                             Button::new(
-                                (
-                                    "action-link".into(),
-                                    SharedString::new_static(action_link.title),
-                                ),
-                                i18n::translate(action_link.button_text),
+                                ("action-link".into(), action_link.title.clone()),
+                                action_link.button_text.clone(),
                             )
                             .tab_index(0_isize)
                             .end_icon(
@@ -1502,14 +1437,14 @@ fn render_settings_item_layout(
                     h_flex()
                         .w_full()
                         .gap_1()
-                        .child(Label::new(i18n::translate(title)))
+                        .child(Label::new(SharedString::new_static(title)))
                         .when_some(reset_fn, |this, reset_to_default| {
                             this.child(
                                 IconButton::new("reset-to-default-btn", IconName::Undo)
                                     .icon_color(Color::Muted)
                                     .icon_size(IconSize::Small)
-                                    .aria_label(t!("Reset to Default"))
-                                    .tooltip(Tooltip::text(t!("Reset to Default")))
+                                    .aria_label("Reset to Default")
+                                    .tooltip(Tooltip::text("Reset to Default"))
                                     .on_click(move |_, window, cx| {
                                         reset_to_default(window, cx);
                                     }),
@@ -1517,17 +1452,14 @@ fn render_settings_item_layout(
                         })
                         .when_some(modified_in, |this, modified_in| {
                             this.child(
-                                Label::new(format!(
-                                    "\u{2014}  {}",
-                                    t!("Modified in {file}", file = modified_in)
-                                ))
-                                .color(Color::Muted)
-                                .size(LabelSize::Small),
+                                Label::new(format!("\u{2014}  Modified in {modified_in}"))
+                                    .color(Color::Muted)
+                                    .size(LabelSize::Small),
                             )
                         }),
                 )
                 .child(
-                    Label::new(i18n::translate(description))
+                    Label::new(SharedString::new_static(description))
                         .size(LabelSize::Small)
                         .color(Color::Muted)
                         .render_code_spans(),
@@ -1567,6 +1499,35 @@ fn render_settings_item(
     let modified_in = file_set_in
         .filter(|f| f != &file)
         .and_then(|f| settings_window.display_name(&f));
+
+    let control = if setting_item.field.is_overridden_by_organization(cx) {
+        h_flex()
+            .gap_2()
+            .child(
+                div()
+                    .id(format!(
+                        "{}-organization-configuration-warning",
+                        setting_item.title
+                    ))
+                    .child(
+                        Icon::new(IconName::Warning)
+                            .size(IconSize::Small)
+                            .color(Color::Warning),
+                    )
+                    .tooltip(|_, cx| {
+                        Tooltip::with_meta(
+                            "Overridden by Organization",
+                            None,
+                            "Contact your organization admins to adjust this setting.",
+                            cx,
+                        )
+                    }),
+            )
+            .child(control)
+            .into_any_element()
+    } else {
+        control
+    };
 
     render_settings_item_layout(
         settings_window,
@@ -1614,11 +1575,11 @@ fn render_settings_item_link(
                 .icon_color(link_icon_color)
                 .icon_size(IconSize::Small)
                 .shape(IconButtonShape::Square)
-                .aria_label(t!("Copy Link"))
-                .tooltip(Tooltip::text(t!("Copy Link")))
+                .aria_label("Copy Link")
+                .tooltip(Tooltip::text("Copy Link"))
                 .when_some(json_path, |this, path| {
                     this.on_click(cx.listener(move |this, _, _, cx| {
-                        let link = format!("aaykra://settings/{}", path);
+                        let link = format!("zed://settings/{}", path);
                         cx.write_to_clipboard(ClipboardItem::new_string(link));
                         this.last_copied_link_path = Some(path);
                         cx.notify();
@@ -1710,6 +1671,7 @@ impl PartialEq for SettingItem {
 #[derive(Clone, PartialEq, Default)]
 enum SubPageType {
     Language,
+    SkillCreator,
     #[default]
     Other,
 }
@@ -1738,9 +1700,9 @@ impl PartialEq for SubPageLink {
 
 #[derive(Clone)]
 struct ActionLink {
-    title: &'static str,
-    description: Option<&'static str>,
-    button_text: &'static str,
+    title: SharedString,
+    description: Option<SharedString>,
+    button_text: SharedString,
     on_click: Arc<dyn Fn(&mut SettingsWindow, &mut Window, &mut App) + Send + Sync>,
     files: FileMask,
 }
@@ -1751,23 +1713,13 @@ impl PartialEq for ActionLink {
     }
 }
 
-fn title_matches_query_word(title: &'static str, query_word: &str) -> bool {
-    title
-        .to_lowercase()
-        .split_whitespace()
-        .any(|title_word| title_word.starts_with(query_word))
-        || i18n::lookup(title).is_some_and(|translation| {
-            translation_matches_query_word(&translation.to_lowercase(), query_word)
-        })
-}
-
 fn all_language_names(cx: &App) -> Vec<SharedString> {
     let state = workspace::AppState::global(cx);
     state
         .languages
         .language_names()
         .into_iter()
-        .filter(|name| name.as_ref() != "Aaykra Keybind Context")
+        .filter(|name| name.as_ref() != "Zed Keybind Context")
         .map(Into::into)
         .collect()
 }
@@ -1783,9 +1735,9 @@ enum SettingsUiFile {
 impl SettingsUiFile {
     fn setting_type(&self) -> &'static str {
         match self {
-            SettingsUiFile::User => n!("User"),
-            SettingsUiFile::Project(_) => n!("Project"),
-            SettingsUiFile::Server(_) => n!("Server"),
+            SettingsUiFile::User => "User",
+            SettingsUiFile::Project(_) => "Project",
+            SettingsUiFile::Server(_) => "Server",
         }
     }
 
@@ -1847,7 +1799,7 @@ impl SettingsWindow {
         let current_file = SettingsUiFile::User;
         let search_bar = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text(&t!("Search settings…"), window, cx);
+            editor.set_placeholder_text("Search settings…", window, cx);
             editor
         });
         cx.subscribe(&search_bar, |this, _, event: &EditorEvent, cx| {
@@ -1867,17 +1819,6 @@ impl SettingsWindow {
         cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
             this.fetch_files(window, cx);
 
-            let pages_with_feature_off =
-                page_data::pages_with_feature_off(SettingsStore::global(cx).merged_settings());
-            let language_changed = this
-                .search_index
-                .as_ref()
-                .is_some_and(|search_index| search_index.language != i18n::language());
-            if pages_with_feature_off != this.pages_with_feature_off || language_changed {
-                this.pages_with_feature_off = pages_with_feature_off;
-                this.update_matches(cx);
-            }
-
             // Whenever settings are changed, it's possible that the changed
             // settings affects the rendering of the `SettingsWindow`, like is
             // the case with `ui_font_size`. When that happens, we need to
@@ -1894,6 +1835,45 @@ impl SettingsWindow {
         })
         .detach();
 
+        use feature_flags::FeatureFlagAppExt as _;
+        let mut last_is_staff = cx.is_staff();
+        cx.observe_global_in::<feature_flags::FeatureFlagStore>(window, move |this, window, cx| {
+            let is_staff = cx.is_staff();
+            if is_staff != last_is_staff {
+                last_is_staff = is_staff;
+                this.rebuild_pages(window, cx);
+            }
+        })
+        .detach();
+
+        cx.observe_global_in::<SkillIndex>(window, |this, _window, cx| {
+            if let Some(skill_index) = cx.try_global::<SkillIndex>() {
+                this.hidden_deleted_skill_directory_paths
+                    .retain(|directory_path| {
+                        skill_index
+                            .global_skills
+                            .iter()
+                            .chain(
+                                skill_index
+                                    .project_skills
+                                    .iter()
+                                    .flat_map(|group| group.skills.iter()),
+                            )
+                            .any(|skill| skill.directory_path.as_path() == directory_path.as_path())
+                    });
+            } else {
+                this.hidden_deleted_skill_directory_paths.clear();
+            }
+            cx.notify();
+        })
+        .detach();
+
+        let language_model_registry = language_model::LanguageModelRegistry::global(cx);
+        cx.subscribe(&language_model_registry, |_, _, _event, cx| {
+            cx.notify();
+        })
+        .detach();
+
         cx.on_window_closed(|cx, _window_id| {
             if let Some(existing_window) = cx
                 .windows()
@@ -1905,6 +1885,8 @@ impl SettingsWindow {
                     window.remove_window();
                 })
                 .ok();
+
+                telemetry::event!("Settings Closed")
             }
         })
         .detach();
@@ -1997,7 +1979,6 @@ impl SettingsWindow {
         };
 
         let list_state = gpui::ListState::new(0, gpui::ListAlignment::Top, px(0.0)).measure_all();
-        list_state.set_scroll_handler(|_, _, _| {});
 
         let mut this = Self {
             title_bar,
@@ -2017,7 +1998,6 @@ impl SettingsWindow {
             search_bar,
             search_task: None,
             filter_table: vec![],
-            pages_with_feature_off: Vec::new(),
             has_query: false,
             content_handles: vec![],
             focus_handle: cx.focus_handle(),
@@ -2039,9 +2019,23 @@ impl SettingsWindow {
                 .tab_index(HEADER_CONTAINER_TAB_INDEX)
                 .tab_stop(false),
             search_index: None,
+            shown_errors: HashSet::default(),
+            hidden_deleted_skill_directory_paths: HashSet::default(),
             regex_validation_error: None,
+            sandbox_host_validation_error: None,
             list_state,
+            bottom_spacer_height: px(0.),
             last_copied_link_path: None,
+            provider_configuration_views: HashMap::default(),
+            configuring_provider: None,
+            last_copied_skill_directory_path: None,
+            llm_provider_form: None,
+            llm_provider_add_focus_handle: cx.focus_handle(),
+            mcp_server_form: None,
+            mcp_add_server_focus_handle: cx.focus_handle(),
+            custom_agent_form: None,
+            external_agent_add_focus_handle: cx.focus_handle(),
+            skill_creator_page: None,
         };
 
         this.fetch_files(window, cx);
@@ -2220,16 +2214,6 @@ impl SettingsWindow {
     fn filter_matches_to_file(&mut self) {
         let current_file = self.current_file.mask();
         for (page, page_filter) in std::iter::zip(&self.pages, &mut self.filter_table) {
-            if self.pages_with_feature_off.contains(&page.title)
-                && let Some(toggle_index) = page
-                    .items
-                    .iter()
-                    .position(|item| matches!(item, SettingsPageItem::SettingItem(_)))
-            {
-                for shown in page_filter.iter_mut().skip(toggle_index + 1) {
-                    *shown = false;
-                }
-            }
             let mut header_index = 0;
             let mut any_found_since_last_header = true;
 
@@ -2325,13 +2309,6 @@ impl SettingsWindow {
 
     fn update_matches(&mut self, cx: &mut Context<SettingsWindow>) {
         self.search_task.take();
-        if self
-            .search_index
-            .as_ref()
-            .is_some_and(|search_index| search_index.language != i18n::language())
-        {
-            self.build_search_index();
-        }
         let query = self.search_bar.read(cx).text(cx);
         if query.is_empty() || self.search_index.is_none() {
             for page in &mut self.filter_table {
@@ -2369,7 +2346,13 @@ impl SettingsWindow {
                     search_index
                         .documents
                         .iter()
-                        .filter(|doc| doc.matches(&query_words))
+                        .filter(|doc| {
+                            query_words.iter().all(|query_word| {
+                                doc.words
+                                    .iter()
+                                    .any(|doc_word| doc_word.starts_with(query_word))
+                            })
+                        })
                         .map(|doc| doc.id)
                         .collect::<Vec<usize>>()
                 }
@@ -2402,6 +2385,7 @@ impl SettingsWindow {
             .ok();
 
             cx.background_executor().timer(Duration::from_secs(1)).await;
+            telemetry::event!("Settings Searched", query = query)
         }));
     }
 
@@ -2414,7 +2398,119 @@ impl SettingsWindow {
     }
 
     fn build_search_index(&mut self) {
-        self.search_index = Some(Arc::new(SearchIndex::new(&self.pages)));
+        fn split_into_words(parts: &[&str]) -> Vec<String> {
+            parts
+                .iter()
+                .flat_map(|s| {
+                    s.split(|c: char| !c.is_alphanumeric())
+                        .filter(|w| !w.is_empty())
+                        .map(|w| w.to_lowercase())
+                })
+                .collect()
+        }
+
+        let mut key_lut: Vec<SearchKeyLUTEntry> = vec![];
+        let mut documents: Vec<SearchDocument> = Vec::default();
+        let mut fuzzy_match_candidates = Vec::default();
+
+        fn push_candidates(
+            fuzzy_match_candidates: &mut Vec<StringMatchCandidate>,
+            key_index: usize,
+            input: &str,
+        ) {
+            for word in input.split_ascii_whitespace() {
+                fuzzy_match_candidates.push(StringMatchCandidate::new(key_index, word));
+            }
+        }
+
+        // PERF: We are currently searching all items even in project files
+        // where many settings are filtered out, using the logic in filter_matches_to_file
+        // we could only search relevant items based on the current file
+        for (page_index, page) in self.pages.iter().enumerate() {
+            let mut header_index = 0;
+            let mut header_str = "";
+            for (item_index, item) in page.items.iter().enumerate() {
+                let key_index = key_lut.len();
+                let mut json_path = None;
+                match item {
+                    SettingsPageItem::DynamicItem(DynamicItem {
+                        discriminant: item, ..
+                    })
+                    | SettingsPageItem::SettingItem(item) => {
+                        json_path = item
+                            .field
+                            .json_path()
+                            .map(|path| path.trim_end_matches('$'));
+                        documents.push(SearchDocument {
+                            id: key_index,
+                            words: split_into_words(&[
+                                page.title,
+                                header_str,
+                                item.title,
+                                item.description,
+                            ]),
+                        });
+                        push_candidates(&mut fuzzy_match_candidates, key_index, item.title);
+                        push_candidates(&mut fuzzy_match_candidates, key_index, item.description);
+                    }
+                    SettingsPageItem::SectionHeader(header) => {
+                        documents.push(SearchDocument {
+                            id: key_index,
+                            words: split_into_words(&[header]),
+                        });
+                        push_candidates(&mut fuzzy_match_candidates, key_index, header);
+                        header_index = item_index;
+                        header_str = *header;
+                    }
+                    SettingsPageItem::SubPageLink(sub_page_link) => {
+                        json_path = sub_page_link.json_path;
+                        let mut parts = vec![page.title, header_str, sub_page_link.title.as_ref()];
+                        parts.extend(sub_page_link.search_aliases);
+                        documents.push(SearchDocument {
+                            id: key_index,
+                            words: split_into_words(&parts),
+                        });
+                        push_candidates(
+                            &mut fuzzy_match_candidates,
+                            key_index,
+                            sub_page_link.title.as_ref(),
+                        );
+                        for alias in sub_page_link.search_aliases {
+                            push_candidates(&mut fuzzy_match_candidates, key_index, alias);
+                        }
+                    }
+                    SettingsPageItem::ActionLink(action_link) => {
+                        documents.push(SearchDocument {
+                            id: key_index,
+                            words: split_into_words(&[
+                                page.title,
+                                header_str,
+                                action_link.title.as_ref(),
+                            ]),
+                        });
+                        push_candidates(
+                            &mut fuzzy_match_candidates,
+                            key_index,
+                            action_link.title.as_ref(),
+                        );
+                    }
+                }
+                push_candidates(&mut fuzzy_match_candidates, key_index, page.title);
+                push_candidates(&mut fuzzy_match_candidates, key_index, header_str);
+
+                key_lut.push(SearchKeyLUTEntry {
+                    page_index,
+                    header_index,
+                    item_index,
+                    json_path,
+                });
+            }
+        }
+        self.search_index = Some(Arc::new(SearchIndex {
+            documents,
+            key_lut,
+            fuzzy_match_candidates,
+        }));
     }
 
     fn build_content_handles(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
@@ -2433,16 +2529,14 @@ impl SettingsWindow {
         let mut visible_items_count = self.visible_page_items().count();
 
         if visible_items_count > 0 {
-            // show page title if page is non empty
-            visible_items_count += 1;
+            // Include the page title and a trailing spacer for scrolling final sections to the top.
+            visible_items_count += 2;
         }
 
         self.list_state.reset(visible_items_count);
     }
 
     fn build_ui(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
-        self.pages_with_feature_off =
-            page_data::pages_with_feature_off(SettingsStore::global(cx).merged_settings());
         if self.pages.is_empty() {
             self.pages = page_data::settings_data(cx);
             self.build_navbar(cx);
@@ -2456,6 +2550,15 @@ impl SettingsWindow {
         self.update_matches(cx);
 
         cx.notify();
+    }
+
+    fn rebuild_pages(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
+        self.pages.clear();
+        self.navbar_entries.clear();
+        self.navbar_focus_subscriptions.clear();
+        self.content_handles.clear();
+        self.build_ui(window, cx);
+        self.build_search_index();
     }
 
     #[track_caller]
@@ -2549,6 +2652,10 @@ impl SettingsWindow {
     }
 
     fn open_navbar_entry_page(&mut self, navbar_entry: usize) {
+        // Navigating to another page dismisses the transient "copied share
+        // link" checkmark shown on a Skills page row.
+        self.last_copied_skill_directory_path = None;
+
         if !self.is_nav_entry_visible(navbar_entry) {
             self.open_first_nav_page();
         }
@@ -2574,9 +2681,14 @@ impl SettingsWindow {
             .enumerate()
             .filter(|(_, (_, entry))| !entry.is_root)
             .map(|(logical_index, (index, entry))| {
+                let title_lower = entry.title.to_lowercase();
                 let matching_words = query_words
                     .iter()
-                    .filter(|query_word| title_matches_query_word(entry.title, query_word))
+                    .filter(|query_word| {
+                        title_lower
+                            .split_whitespace()
+                            .any(|title_word| title_word.starts_with(*query_word))
+                    })
                     .count();
                 (logical_index, index, matching_words)
             })
@@ -2595,9 +2707,14 @@ impl SettingsWindow {
             .visible_page_items()
             .enumerate()
             .find(|(_, (_, item))| match item {
-                SettingsPageItem::SectionHeader(title) => query_words
-                    .iter()
-                    .all(|query_word| title_matches_query_word(title, query_word)),
+                SettingsPageItem::SectionHeader(title) => {
+                    let title_lower = title.to_lowercase();
+                    query_words.iter().all(|query_word| {
+                        title_lower
+                            .split_whitespace()
+                            .any(|title_word| title_word.starts_with(query_word))
+                    })
+                }
                 _ => false,
             })
             .map(|(position, _)| position);
@@ -2629,6 +2746,10 @@ impl SettingsWindow {
         }
         self.current_file = self.files[ix].0.clone();
 
+        if let SettingsUiFile::Project((_, _)) = &self.current_file {
+            telemetry::event!("Setting Project Clicked");
+        }
+
         self.build_ui(window, cx);
 
         if self
@@ -2655,6 +2776,12 @@ impl SettingsWindow {
             return;
         }
         self.current_file = self.files[ix].0.clone();
+
+        if let SettingsUiFile::Project((_, _)) = &self.current_file {
+            telemetry::event!("Setting Project Clicked");
+        }
+
+        self.last_copied_skill_directory_path = None;
 
         let sub_page_stack = std::mem::take(&mut self.sub_page_stack);
         self.build_ui(window, cx);
@@ -2749,7 +2876,7 @@ impl SettingsWindow {
         h_flex()
             .id("settings-ui-files-header")
             .role(Role::Group)
-            .aria_label(t!("Settings File"))
+            .aria_label("Settings File")
             .w_full()
             .gap_1()
             .justify_between()
@@ -2814,7 +2941,7 @@ impl SettingsWindow {
                                         }),
                                     )
                                     .style(DropdownStyle::Subtle)
-                                    .trigger_tooltip(Tooltip::text(t!("View Other Projects")))
+                                    .trigger_tooltip(Tooltip::text("View Other Projects"))
                                     .trigger_icon(IconName::ChevronDown)
                                     .attach(gpui::Anchor::BottomLeft)
                                     .offset(gpui::Point {
@@ -2827,11 +2954,11 @@ impl SettingsWindow {
                     }),
             )
             .child(
-                Button::new(edit_in_json_id, t!("Edit in settings.json"))
+                Button::new(edit_in_json_id, "Edit in settings.json")
                     .tab_index(0_isize)
                     .style(ButtonStyle::OutlinedGhost)
                     .tooltip(Tooltip::for_action_title_in(
-                        t!("Edit in settings.json"),
+                        "Edit in settings.json",
                         &OpenCurrentFile,
                         &self.focus_handle,
                     ))
@@ -2843,7 +2970,7 @@ impl SettingsWindow {
 
     pub(crate) fn display_name(&self, file: &SettingsUiFile) -> Option<String> {
         match file {
-            SettingsUiFile::User => Some(t!("User").to_string()),
+            SettingsUiFile::User => Some("User".to_string()),
             SettingsUiFile::Project((worktree_id, path)) => self
                 .worktree_root_dirs
                 .get(&worktree_id)
@@ -2899,7 +3026,7 @@ impl SettingsWindow {
         h_flex()
             .id("settings-ui-search")
             .role(Role::SearchInput)
-            .aria_label(t!("Search Settings"))
+            .aria_label("Search Settings")
             .aria_value(a11y_value)
             .track_focus(&self.search_bar.focus_handle(cx))
             .a11y_synthetic_children(a11y_text_runs)
@@ -2920,7 +3047,7 @@ impl SettingsWindow {
                     IconButton::new("clear-btn", IconName::Close)
                         .icon_color(Color::Muted)
                         .icon_size(IconSize::Small)
-                        .tooltip(Tooltip::text(t!("Clear")))
+                        .tooltip(Tooltip::text("Clear"))
                         .on_click(cx.listener(|settings_window, _, window, cx| {
                             settings_window.clear_search(window, cx);
                         })),
@@ -2944,12 +3071,12 @@ impl SettingsWindow {
                 .visible_navbar_entries()
                 .any(|(_, entry)| entry.focus_handle.is_focused(window))
         {
-            t!("Focus Content")
+            "Focus Content"
         } else {
-            t!("Focus Navbar")
+            "Focus Navbar"
         };
 
-        let mut key_context = KeyContext::new_with_defaults();
+        let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add("NavigationMenu");
         key_context.add("menu");
         if self.search_bar.focus_handle(cx).is_focused(window) {
@@ -3087,7 +3214,7 @@ impl SettingsWindow {
                 v_flex()
                     .id("settings-ui-nav")
                     .role(Role::Tree)
-                    .aria_label(t!("Settings Navigation"))
+                    .aria_label("Settings Navigation")
                     .flex_1()
                     .overflow_hidden()
                     .track_focus(&self.navbar_focus_handle.focus_handle(cx))
@@ -3104,7 +3231,7 @@ impl SettingsWindow {
                                     .map(|(entry_index, entry)| {
                                         TreeViewItem::new(
                                             ("settings-ui-navbar-entry", entry_index),
-                                            i18n::translate(entry.title),
+                                            entry.title,
                                         )
                                         .track_focus(&entry.focus_handle)
                                         .root_item(entry.is_root)
@@ -3122,6 +3249,10 @@ impl SettingsWindow {
                                                 ))
                                         })
                                         .on_click({
+                                            let category = this.pages[entry.page_index].title;
+                                            let subcategory =
+                                                (!entry.is_root).then_some(entry.title);
+
                                             cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
                                                 if this.toggle_navbar_entry_on_double_click(
                                                         entry_index,
@@ -3133,6 +3264,11 @@ impl SettingsWindow {
                                                     return;
                                                 }
 
+                                                telemetry::event!(
+                                                    "Settings Navigation Clicked",
+                                                    category = category,
+                                                    subcategory = subcategory
+                                                );
 
                                                 this.open_and_scroll_to_navbar_entry(
                                                     entry_index,
@@ -3269,10 +3405,7 @@ impl SettingsWindow {
                 scroll_handle.set_offset(point(px(0.), px(0.)));
             }
 
-            self.list_state.scroll_to(gpui::ListOffset {
-                item_ix: 0,
-                offset_in_item: px(0.),
-            });
+            self.list_state.scroll_to(gpui::ListOffset::default());
             return;
         }
         self.list_state.scroll_to(gpui::ListOffset {
@@ -3337,8 +3470,8 @@ impl SettingsWindow {
     ) -> impl IntoElement {
         let scope_name: SharedString = self
             .display_name(&self.current_file)
-            .map(SharedString::from)
-            .unwrap_or_else(|| i18n::translate(self.current_file.setting_type()));
+            .unwrap_or_else(|| self.current_file.setting_type().to_string())
+            .into();
 
         // Only offer scopes in which every sub-page in the stack is available.
         let allowed_mask = self
@@ -3361,7 +3494,7 @@ impl SettingsWindow {
                 "sub-page-scope-picker",
                 scope_name,
                 ContextMenu::build(window, cx, move |mut menu, _, _| {
-                    menu = menu.header(t!("Scope"));
+                    menu = menu.header("Scope");
 
                     for ix in allowed_file_indices {
                         let (file, focus_handle) = &self.files[ix];
@@ -3391,7 +3524,7 @@ impl SettingsWindow {
                 }),
             )
             .style(DropdownStyle::Subtle)
-            .trigger_tooltip(Tooltip::text(t!("Change Scope")))
+            .trigger_tooltip(Tooltip::text("Change Scope"))
             .attach(gpui::Anchor::BottomLeft)
             .offset(gpui::Point {
                 x: px(0.0),
@@ -3413,7 +3546,7 @@ impl SettingsWindow {
             .child(Label::new("/").color(Color::Muted))
             .children(
                 itertools::intersperse(
-                    std::iter::once(i18n::translate(self.current_page().title)).chain(
+                    std::iter::once(self.current_page().title.into()).chain(
                         self.sub_page_stack
                             .iter()
                             .enumerate()
@@ -3438,9 +3571,9 @@ impl SettingsWindow {
             .items_center()
             .justify_center()
             .gap_1()
-            .child(Label::new(t!("No Results")))
+            .child(Label::new("No Results"))
             .child(
-                Label::new(t!("No settings match \"{query}\"", query = search_query))
+                Label::new(format!("No settings match \"{}\"", search_query))
                     .size(LabelSize::Small)
                     .color(Color::Muted),
             )
@@ -3453,9 +3586,16 @@ impl SettingsWindow {
     ) -> impl IntoElement {
         let current_page_index = self.current_page_index();
         let mut page_content = v_flex()
+            .on_children_prepainted(cx.processor(|settings_window, _, window, cx| {
+                let previous_entry = settings_window.navbar_entry;
+                settings_window.update_navbar_entry_from_scroll_position(window);
+                if settings_window.navbar_entry != previous_entry {
+                    cx.defer_in(window, |_, _, cx| cx.notify());
+                }
+            }))
             .id("settings-ui-page")
             .role(Role::Group)
-            .aria_label(t!("Settings Content"))
+            .aria_label("Settings Content")
             .size_full();
 
         let has_active_search = !self.search_bar.read(cx).is_empty(cx);
@@ -3475,62 +3615,99 @@ impl SettingsWindow {
                 .navbar_entries
                 .iter()
                 .find(|entry| entry.is_root && entry.page_index == self.current_page_index())
-                .map(|entry| i18n::translate(entry.title));
+                .map(|entry| entry.title);
 
-            let list_content = list(
-                self.list_state.clone(),
-                cx.processor(move |this, index, window, cx| {
-                    if index == 0 {
-                        return div()
-                            .px_8()
-                            .when(this.sub_page_stack.is_empty(), |this| {
-                                this.when_some(root_nav_label.clone(), |this, title| {
-                                    this.child(
-                                        Label::new(title).size(LabelSize::Large).mt_2().mb_3(),
-                                    )
-                                })
+            let render_item = cx.processor(move |settings_window, index, window, cx| {
+                if index == 0 {
+                    return div()
+                        .px_8()
+                        .when(settings_window.sub_page_stack.is_empty(), |element| {
+                            element.when_some(root_nav_label, |element, title| {
+                                element
+                                    .child(Label::new(title).size(LabelSize::Large).mt_2().mb_3())
                             })
-                            .into_any_element();
+                        })
+                        .into_any_element();
+                }
+
+                let mut visible_items = settings_window.visible_page_items();
+                let Some((actual_item_index, item)) = visible_items.nth(index - 1) else {
+                    return div()
+                        .h(settings_window.bottom_spacer_height)
+                        .into_any_element();
+                };
+
+                let next_is_header = visible_items
+                    .next()
+                    .map(|(_, item)| matches!(item, SettingsPageItem::SectionHeader(_)))
+                    .unwrap_or(false);
+
+                let is_last = Some(actual_item_index) == last_non_header_index;
+                let is_last_in_section = next_is_header || is_last;
+
+                let bottom_border = !is_last_in_section;
+                let extra_bottom_padding = is_last_in_section;
+
+                let item_focus_handle = settings_window.content_handles[current_page_index]
+                    [actual_item_index]
+                    .focus_handle(cx);
+
+                v_flex()
+                    .id(("settings-page-item", actual_item_index))
+                    .track_focus(&item_focus_handle)
+                    .w_full()
+                    .min_w_0()
+                    .child(item.render(
+                        settings_window,
+                        actual_item_index,
+                        bottom_border,
+                        extra_bottom_padding,
+                        window,
+                        cx,
+                    ))
+                    .into_any_element()
+            });
+
+            let settings_window = cx.entity();
+            let list_state = self.list_state.clone();
+            page_content = page_content.child(container_query(move |size, window, cx| {
+                let count = list_state.item_count();
+                let last_index = count.checked_sub(2);
+                let mut last_item = last_index.map(|index| render_item(index, window, cx));
+                if let Some(last_item) = last_item.as_mut() {
+                    let last_item_size = last_item.layout_as_root(
+                        gpui::size(
+                            AvailableSpace::Definite(size.width),
+                            AvailableSpace::MinContent,
+                        ),
+                        window,
+                        cx,
+                    );
+                    let spacer_height = (size.height - last_item_size.height).max(px(0.));
+                    settings_window.update(cx, |settings_window, _| {
+                        if list_state
+                            .bounds_for_item(count - 2)
+                            .is_some_and(|bounds| bounds.size != last_item_size)
+                        {
+                            list_state.remeasure_items(count - 2..count - 1);
+                        }
+                        if settings_window.bottom_spacer_height != spacer_height {
+                            settings_window.bottom_spacer_height = spacer_height;
+                            list_state.remeasure_items(count - 1..count);
+                        }
+                    });
+                }
+                list(list_state, move |index, window, cx| {
+                    if Some(index) == last_index
+                        && let Some(last_item) = last_item.take()
+                    {
+                        last_item
+                    } else {
+                        render_item(index, window, cx)
                     }
-
-                    let mut visible_items = this.visible_page_items();
-                    let Some((actual_item_index, item)) = visible_items.nth(index - 1) else {
-                        return gpui::Empty.into_any_element();
-                    };
-
-                    let next_is_header = visible_items
-                        .next()
-                        .map(|(_, item)| matches!(item, SettingsPageItem::SectionHeader(_)))
-                        .unwrap_or(false);
-
-                    let is_last = Some(actual_item_index) == last_non_header_index;
-                    let is_last_in_section = next_is_header || is_last;
-
-                    let bottom_border = !is_last_in_section;
-                    let extra_bottom_padding = is_last_in_section;
-
-                    let item_focus_handle = this.content_handles[current_page_index]
-                        [actual_item_index]
-                        .focus_handle(cx);
-
-                    v_flex()
-                        .id(("settings-page-item", actual_item_index))
-                        .track_focus(&item_focus_handle)
-                        .w_full()
-                        .min_w_0()
-                        .child(item.render(
-                            this,
-                            actual_item_index,
-                            bottom_border,
-                            extra_bottom_padding,
-                            window,
-                            cx,
-                        ))
-                        .into_any_element()
-                }),
-            );
-
-            page_content = page_content.child(list_content.size_full())
+                })
+                .size_full()
+            }))
         }
         page_content
     }
@@ -3550,13 +3727,28 @@ impl SettingsWindow {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(scroll_handle);
-        self.render_sub_page_items_in(page_content, items, window, cx)
+        self.render_sub_page_items_in(page_content, items, false, window, cx)
+    }
+
+    fn render_sub_page_items_section<'a, Items>(
+        &self,
+        items: Items,
+        is_inline_section: bool,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) -> impl IntoElement
+    where
+        Items: Iterator<Item = (usize, &'a SettingsPageItem)>,
+    {
+        let page_content = v_flex().id("settings-ui-sub-page-section").size_full();
+        self.render_sub_page_items_in(page_content, items, is_inline_section, window, cx)
     }
 
     fn render_sub_page_items_in<'a, Items>(
         &self,
         page_content: Stateful<Div>,
         items: Items,
+        is_inline_section: bool,
         window: &mut Window,
         cx: &mut Context<SettingsWindow>,
     ) -> impl IntoElement
@@ -3583,7 +3775,7 @@ impl SettingsWindow {
                 .navbar_entries
                 .iter()
                 .find(|entry| entry.is_root && entry.page_index == self.current_page_index())
-                .map(|entry| i18n::translate(entry.title));
+                .map(|entry| entry.title);
 
             page_content
                 .when(self.sub_page_stack.is_empty(), |this| {
@@ -3597,9 +3789,10 @@ impl SettingsWindow {
                         let next_is_header = items.get(index + 1).is_some_and(|(_, next_item)| {
                             matches!(next_item, SettingsPageItem::SectionHeader(_))
                         });
-                        let bottom_border = !next_is_header && !is_last_item;
+                        let bottom_border = !is_inline_section && !next_is_header && !is_last_item;
 
-                        let extra_bottom_padding = next_is_header || is_last_item;
+                        let extra_bottom_padding =
+                            !is_inline_section && (next_is_header || is_last_item);
 
                         v_flex()
                             .w_full()
@@ -3627,6 +3820,13 @@ impl SettingsWindow {
         let page_content;
 
         if let Some(current_sub_page) = self.sub_page_stack.last() {
+            let is_skills_page =
+                current_sub_page.link.json_path == Some(AGENT_SKILLS_SETTINGS_PATH);
+            let is_llm_providers_page = current_sub_page.link.json_path == Some("llm_providers")
+                && current_sub_page.link.title.as_ref() == "LLM Providers";
+            let is_external_agents_page = current_sub_page.link.json_path == Some("agent_servers");
+            let is_mcp_servers_page = current_sub_page.link.json_path == Some("context_servers");
+
             page_header = h_flex()
                 .w_full()
                 .min_w_0()
@@ -3651,11 +3851,11 @@ impl SettingsWindow {
                         .flex_shrink_0()
                         .when(current_sub_page.link.in_json, |this| {
                             this.child(
-                                Button::new("open-in-settings-file", t!("Edit in settings.json"))
+                                Button::new("open-in-settings-file", "Edit in settings.json")
                                     .tab_index(0_isize)
                                     .style(ButtonStyle::OutlinedGhost)
                                     .tooltip(Tooltip::for_action_title_in(
-                                        t!("Edit in settings.json"),
+                                        "Edit in settings.json",
                                         &OpenCurrentFile,
                                         &self.focus_handle,
                                     ))
@@ -3663,6 +3863,29 @@ impl SettingsWindow {
                                         this.open_current_settings_file(window, cx);
                                     })),
                             )
+                        })
+                        .when(is_llm_providers_page, |this| {
+                            this.child(pages::render_add_llm_provider_popover(self, window, cx))
+                        })
+                        .when(is_skills_page, |this| {
+                            this.child(
+                                Button::new("open-skill-creator", "Create Skill")
+                                    .tab_index(0_isize)
+                                    .style(ButtonStyle::OutlinedGhost)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_skill_creator_sub_page(
+                                            pages::SkillCreatorOpenMode::Form,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .when(is_external_agents_page, |this| {
+                            this.child(pages::render_add_agent_popover(self, window, cx))
+                        })
+                        .when(is_mcp_servers_page, |this| {
+                            this.child(pages::render_add_server_popover(self, window, cx))
                         }),
                 )
                 .into_any_element();
@@ -3685,10 +3908,14 @@ impl SettingsWindow {
             SettingsStore::global(cx).error_for_file(self.current_file.to_settings())
         {
             fn banner(
-                label: SharedString,
+                label: &'static str,
                 error: String,
+                shown_errors: &mut HashSet<String>,
                 cx: &mut Context<SettingsWindow>,
             ) -> impl IntoElement {
+                if shown_errors.insert(error.clone()) {
+                    telemetry::event!("Settings Error Shown", label = label, error = &error);
+                }
                 Banner::new()
                     .severity(Severity::Warning)
                     .child(
@@ -3700,7 +3927,7 @@ impl SettingsWindow {
                     )
                     .action_slot(
                         div().pr_1().pb_1().child(
-                            Button::new("fix-in-json", t!("Fix in settings.json"))
+                            Button::new("fix-in-json", "Fix in settings.json")
                                 .tab_index(0_isize)
                                 .style(ButtonStyle::Tinted(ui::TintColor::Warning))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -3711,15 +3938,36 @@ impl SettingsWindow {
             }
 
             let parse_error = error.parse_error();
+            let parse_failed = parse_error.is_some();
 
             warning_banner = v_flex()
                 .gap_2()
                 .when_some(parse_error, |this, err| {
                     this.child(banner(
-                        t!("Failed to load your settings. Some values may be incorrect and changes may be lost."),
+                        "Failed to load your settings. Some values may be incorrect and changes may be lost.",
                         err,
+                        &mut self.shown_errors,
                         cx,
                     ))
+                })
+                .map(|this| match &error.migration_status {
+                    settings::MigrationStatus::Succeeded => this.child(banner(
+                        "Your settings are out of date, and need to be updated.",
+                        match &self.current_file {
+                            SettingsUiFile::User => "They can be automatically migrated to the latest version.",
+                            SettingsUiFile::Server(_) | SettingsUiFile::Project(_)  => "They must be manually migrated to the latest version."
+                        }.to_string(),
+                        &mut self.shown_errors,
+                        cx,
+                    )),
+                    settings::MigrationStatus::Failed { error: err } if !parse_failed => this
+                        .child(banner(
+                            "Your settings file is out of date, automatic migration failed",
+                            err.clone(),
+                            &mut self.shown_errors,
+                            cx,
+                        )),
+                    _ => this,
                 })
                 .into_any_element()
         }
@@ -3746,18 +3994,18 @@ impl SettingsWindow {
                         v_flex()
                             .my_0p5()
                             .gap_0p5()
-                            .child(Label::new(t!("Restricted Mode")))
+                            .child(Label::new("Restricted Mode"))
                             .child(
-                                Label::new(t!(
-                                    "This project is in restricted mode. Some project settings may not apply."
-                                ))
+                                Label::new(
+                                    "This project is in restricted mode. Some project settings may not apply.",
+                                )
                                 .size(LabelSize::Small)
                                 .color(Color::Muted),
                             ),
                     )
                     .action_slot(
                         div().pr_2().pb_1().child(
-                            Button::new("manage-trust", t!("Manage Trust"))
+                            Button::new("manage-trust", "Manage Trust")
                                 .style(ButtonStyle::Tinted(ui::TintColor::Warning))
                                 .on_click(cx.listener(move |_this, _, window, cx| {
                                     if let Some(original_window) = original_window {
@@ -3811,7 +4059,17 @@ impl SettingsWindow {
                     }
                     if handle.contains_focused(window, cx) {
                         let next_logical_index = logical_index + offset + 1;
-                        this.list_state.scroll_to_reveal_item(next_logical_index);
+                        let visible_item_count = this.visible_page_items().count();
+                        if next_logical_index <= visible_item_count {
+                            this.list_state.scroll_to_reveal_item(next_logical_index);
+                        } else if let Some(bounds) =
+                            this.list_state.bounds_for_item(visible_item_count)
+                        {
+                            this.list_state.scroll_by(
+                                (bounds.bottom() - this.list_state.viewport_bounds().bottom())
+                                    .max(px(0.)),
+                            );
+                        }
                         // We need to render the next item to ensure it's focus handle is in the element tree
                         cx.on_next_frame(window, |_, window, cx| {
                             cx.notify();
@@ -3859,18 +4117,6 @@ impl SettingsWindow {
                 }
                 window.focus_prev(cx);
             }))
-            .when(current_sub_page.is_none(), |this| {
-                this.vertical_scrollbar_for(&self.list_state, window, cx)
-            })
-            .when_some(current_sub_page, |this, current_sub_page| {
-                this.custom_scrollbars(
-                    Scrollbars::new(ui::ScrollAxes::Vertical)
-                        .tracked_scroll_handle(&current_sub_page.scroll_handle)
-                        .id((current_sub_page.link.title.clone(), 42)),
-                    window,
-                    cx,
-                )
-            })
             .track_focus(&self.content_focus_handle.focus_handle(cx))
             .pt_6()
             .gap_4()
@@ -3894,6 +4140,18 @@ impl SettingsWindow {
                     .tab_index(CONTENT_GROUP_TAB_INDEX)
                     .child(page_content),
             )
+            .when(current_sub_page.is_none(), |element| {
+                element.vertical_scrollbar_for(&self.list_state, window, cx)
+            })
+            .when_some(current_sub_page, |element, current_sub_page| {
+                element.custom_scrollbars(
+                    Scrollbars::new(ui::ScrollAxes::Vertical)
+                        .tracked_scroll_handle(&current_sub_page.scroll_handle)
+                        .id((current_sub_page.link.title.clone(), 42)),
+                    window,
+                    cx,
+                )
+            })
     }
 
     /// This function will create a new settings file if one doesn't exist
@@ -3929,7 +4187,7 @@ impl SettingsWindow {
                 window.remove_window();
             }
             SettingsUiFile::Project((worktree_id, path)) => {
-                let settings_path = project_settings_file_path(*worktree_id, &path, cx);
+                let settings_path = path.join(paths::local_settings_file_relative_path());
                 let app_state = workspace::AppState::global(cx);
 
                 let Some((workspace_window, worktree, corresponding_workspace)) = app_state
@@ -3963,7 +4221,7 @@ impl SettingsWindow {
                 } else {
                     Some(worktree.update(cx, |tree, cx| {
                         tree.create_entry(
-                            settings_path.clone(),
+                            settings_path.clone().into(),
                             false,
                             Some(initial_project_settings_content().as_bytes().to_vec()),
                             cx,
@@ -4035,6 +4293,53 @@ impl SettingsWindow {
         ix == self.navbar_entry
     }
 
+    fn update_navbar_entry_from_scroll_position(&mut self, window: &Window) {
+        if self.navbar_entries.get(self.navbar_entry).is_none() || !self.sub_page_stack.is_empty() {
+            return;
+        }
+
+        let root_index = self.root_entry_containing(self.navbar_entry);
+        if !self.navbar_entries[root_index].expanded && !self.has_query {
+            self.navbar_entry = root_index;
+            return;
+        }
+
+        // The list's first row is the page title, not a settings item.
+        let top_index = self
+            .list_state
+            .logical_scroll_top()
+            .item_ix
+            .saturating_sub(1);
+        let viewport = self.list_state.viewport_bounds();
+        let section_index = self
+            .visible_page_items()
+            .enumerate()
+            .filter_map(|(position, (index, item))| {
+                if !matches!(item, SettingsPageItem::SectionHeader(_)) {
+                    return None;
+                }
+                let near_top = position <= top_index
+                    || self
+                        .list_state
+                        .bounds_for_item(position + 1)
+                        .is_some_and(|bounds| {
+                            bounds.intersects(&viewport)
+                                && bounds.top() <= viewport.top() + window.rem_size() * 1.5
+                        });
+                near_top.then_some(index)
+            })
+            .last();
+
+        self.navbar_entry = section_index
+            .and_then(|section_index| {
+                self.navbar_entries.iter().position(|entry| {
+                    entry.page_index == self.current_page_index()
+                        && entry.item_index == Some(section_index)
+                })
+            })
+            .unwrap_or(root_index);
+    }
+
     fn push_sub_page(
         &mut self,
         sub_page_link: SubPageLink,
@@ -4042,8 +4347,10 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<SettingsWindow>,
     ) {
+        self.sandbox_host_validation_error = None;
         self.sub_page_stack
             .push(SubPage::new(sub_page_link, section_header));
+        self.retry_llm_provider_authentication(cx);
         self.content_focus_handle.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
@@ -4079,6 +4386,102 @@ impl SettingsWindow {
         self.push_sub_page(sub_page_link, section_header.into(), window, cx);
     }
 
+    pub(crate) fn skill_creator_page(&self) -> Option<Entity<pages::SkillCreatorPage>> {
+        self.skill_creator_page
+            .as_ref()
+            .map(|(page, _)| page.clone())
+    }
+
+    /// If the creator is already the active sub-page, the open mode is applied
+    /// to the existing form instead
+    pub fn open_skill_creator_sub_page(
+        &mut self,
+        open_mode: pages::SkillCreatorOpenMode,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) {
+        let creator_is_active_sub_page = self
+            .sub_page_stack
+            .last()
+            .is_some_and(|sub_page| sub_page.link.r#type == SubPageType::SkillCreator);
+
+        if creator_is_active_sub_page && let Some((page, _)) = &self.skill_creator_page {
+            let page = page.clone();
+            page.update(cx, |page, cx| page.apply_open_mode(open_mode, window, cx));
+            return;
+        }
+
+        let settings_window = cx.weak_entity();
+        let page = cx.new(|cx| pages::SkillCreatorPage::new(settings_window, window, cx));
+
+        let subscription =
+            cx.subscribe_in(
+                &page,
+                window,
+                |this, _page, event: &pages::SkillCreatorEvent, window, cx| match event {
+                    pages::SkillCreatorEvent::Dismissed | pages::SkillCreatorEvent::Saved => {
+                        if this.sub_page_stack.last().is_some_and(|sub_page| {
+                            sub_page.link.r#type == SubPageType::SkillCreator
+                        }) {
+                            this.pop_sub_page(window, cx);
+                        }
+                    }
+                },
+            );
+
+        self.skill_creator_page = Some((page.clone(), subscription));
+
+        let sub_page_link = SubPageLink {
+            title: "Create Skill".into(),
+            r#type: SubPageType::SkillCreator,
+            description: None,
+            search_aliases: &[],
+            json_path: None,
+            in_json: false,
+            files: USER | PROJECT,
+            render: pages::render_skill_creator_page,
+        };
+
+        self.push_sub_page(sub_page_link, "Agent".into(), window, cx);
+
+        let creating_from_url = !matches!(open_mode, pages::SkillCreatorOpenMode::Url { .. });
+        page.update(cx, |page, cx| {
+            page.apply_open_mode(open_mode, window, cx);
+        });
+        if creating_from_url {
+            let name_editor_focus_handle = page.read(cx).name_editor_focus_handle(cx);
+            window.focus(&name_editor_focus_handle, cx);
+        }
+    }
+
+    pub fn navigate_to_skill_creator(
+        &mut self,
+        open_mode: pages::SkillCreatorOpenMode,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) {
+        self.sub_page_stack.clear();
+        let skills_page_index = self.pages.iter().position(|page| {
+            page.items.iter().any(|item| {
+                matches!(
+                    item,
+                    SettingsPageItem::SubPageLink(link)
+                        if link.json_path == Some(AGENT_SKILLS_SETTINGS_PATH)
+                )
+            })
+        });
+        if let Some(page_index) = skills_page_index
+            && let Some(navbar_entry_index) = self
+                .navbar_entries
+                .iter()
+                .position(|entry| entry.page_index == page_index && entry.is_root)
+        {
+            self.open_navbar_entry_page(navbar_entry_index);
+        }
+        self.navigate_to_sub_page(AGENT_SKILLS_SETTINGS_PATH, window, cx);
+        self.open_skill_creator_sub_page(open_mode, window, cx);
+    }
+
     /// Navigate to a sub-page by its json_path.
     /// Returns true if the sub-page was found and pushed, false otherwise.
     pub fn navigate_to_sub_page(
@@ -4096,8 +4499,8 @@ impl SettingsWindow {
                             .iter()
                             .take(item_index)
                             .rev()
-                            .find_map(|item| item.header_text().map(i18n::translate))
-                            .unwrap_or_else(|| t!("Settings"));
+                            .find_map(|item| item.header_text().map(SharedString::new_static))
+                            .unwrap_or_else(|| "Settings".into());
 
                         self.push_sub_page(sub_page_link.clone(), section_header, window, cx);
                         return true;
@@ -4152,9 +4555,32 @@ impl SettingsWindow {
 
     pub(crate) fn pop_sub_page(&mut self, window: &mut Window, cx: &mut Context<SettingsWindow>) {
         self.regex_validation_error = None;
-        self.sub_page_stack.pop();
+        self.sandbox_host_validation_error = None;
+        if let Some(popped) = self.sub_page_stack.pop()
+            && popped.link.r#type == SubPageType::SkillCreator
+        {
+            self.skill_creator_page = None;
+        }
+        self.retry_llm_provider_authentication(cx);
         self.content_focus_handle.focus_handle(cx).focus(window, cx);
         cx.notify();
+    }
+
+    fn retry_llm_provider_authentication(&self, cx: &mut Context<Self>) {
+        if self.sub_page_stack.last().is_some_and(|sub_page| {
+            sub_page.link.json_path == Some("llm_providers")
+                && sub_page.link.title.as_ref() == "LLM Providers"
+        }) && !DisableAiSettings::get_global(cx).disable_ai
+        {
+            language_model::LanguageModelRegistry::global(cx)
+                .update(cx, |registry, cx| registry.retry_authentication(cx));
+        }
+    }
+
+    pub(crate) fn active_project(&self, cx: &App) -> Option<Entity<Project>> {
+        let original_window = self.original_window.as_ref()?;
+        let multi_workspace = original_window.read(cx).ok()?;
+        Some(multi_workspace.workspace().read(cx).project().clone())
     }
 
     fn focus_file_at_index(&mut self, index: usize, window: &mut Window, cx: &mut App) {
@@ -4380,22 +4806,39 @@ fn open_user_settings_in_workspace(
 
 fn update_settings_file(
     file: SettingsUiFile,
+    file_name: Option<&'static str>,
     window: &mut Window,
     cx: &mut App,
     update: impl 'static + Send + FnOnce(&mut SettingsContent, &App),
 ) -> Result<()> {
+    let mut update = Some(update);
+    update_settings_file_inner(file, file_name, window, cx, &mut || {
+        Box::new(update.take().expect("called once"))
+    })
+}
+
+#[inline(never)]
+fn update_settings_file_inner(
+    file: SettingsUiFile,
+    file_name: Option<&'static str>,
+    window: &mut Window,
+    cx: &mut App,
+    update: &mut dyn FnMut() -> Box<dyn Send + FnOnce(&mut SettingsContent, &App)>,
+) -> Result<()> {
+    telemetry::event!("Settings Change", setting = file_name, type = file.setting_type());
+
     match file {
         SettingsUiFile::Project((worktree_id, rel_path)) => {
-            let rel_path = project_settings_file_path(worktree_id, &rel_path, cx);
+            let rel_path = rel_path.join(paths::local_settings_file_relative_path());
             let Some(settings_window) = window.root::<SettingsWindow>().flatten() else {
                 anyhow::bail!("No settings window found");
             };
 
-            update_project_setting_file(worktree_id, rel_path, update, settings_window, cx)
+            update_project_setting_file(worktree_id, rel_path.into(), update, settings_window, cx)
         }
         SettingsUiFile::User => {
             // todo(settings_ui) error?
-            SettingsStore::global(cx).update_settings_file(<dyn fs::Fs>::global(cx), update);
+            SettingsStore::global(cx).update_settings_file(<dyn fs::Fs>::global(cx), update());
             Ok(())
         }
         SettingsUiFile::Server(_) => unimplemented!(),
@@ -4520,38 +4963,11 @@ impl ProjectSettingsUpdateQueue {
     }
 }
 
-/// Uses `.aaykra/settings.json`, falling back to an existing `.zed/settings.json`.
-fn project_settings_file_path(
-    worktree_id: WorktreeId,
-    project_dir: &RelPath,
-    cx: &App,
-) -> Arc<RelPath> {
-    let settings_path = project_dir.join(paths::local_settings_file_relative_path());
-    let legacy_settings_path = project_dir.join(paths::legacy_local_settings_file_relative_path());
-    let worktree = workspace::AppState::global(cx)
-        .workspace_store
-        .read(cx)
-        .workspaces()
-        .filter_map(|workspace| workspace.upgrade())
-        .find_map(|workspace| {
-            workspace
-                .read(cx)
-                .project()
-                .read(cx)
-                .worktree_for_id(worktree_id, cx)
-        });
-    paths::resolve_local_config_path(settings_path, legacy_settings_path, |candidate| {
-        worktree
-            .as_ref()
-            .is_some_and(|worktree| worktree.read(cx).entry_for_path(candidate).is_some())
-    })
-    .into()
-}
-
+#[inline(never)]
 fn update_project_setting_file(
     worktree_id: WorktreeId,
     rel_path: Arc<RelPath>,
-    update: impl 'static + FnOnce(&mut SettingsContent, &App),
+    update: &mut dyn FnMut() -> Box<dyn Send + FnOnce(&mut SettingsContent, &App)>,
     settings_window: Entity<SettingsWindow>,
     cx: &mut App,
 ) -> Result<()> {
@@ -4572,7 +4988,7 @@ fn update_project_setting_file(
         settings_window: settings_window.downgrade(),
         project: project.downgrade(),
         worktree: worktree.downgrade(),
-        update: Box::new(update),
+        update: update(),
     };
 
     ProjectSettingsUpdateQueue::enqueue(cx, entry);
@@ -4582,21 +4998,39 @@ fn update_project_setting_file(
 
 /// Derives a human-readable label for assistive technology from a setting's
 /// JSON path, e.g. `"buffer_font_size"` becomes `"Buffer Font Size"`.
+struct CurrentSettingsValue<'a, T> {
+    value: &'a T,
+    disabled: bool,
+}
+
 fn get_current_value<'a, T>(
     settings_store: &'a SettingsStore,
     file: &SettingsUiFile,
     field: &'a SettingField<T>,
-) -> Option<&'a T> {
+    cx: &'a App,
+) -> Option<CurrentSettingsValue<'a, T>> {
+    let user_store = AppState::global(cx).user_store.read(cx);
+    let org_config = user_store.current_organization_configuration();
+
     let (_file, value) = settings_store.get_value_from_file(file.to_settings(), field.pick);
-    value
+    let value = value?;
+
+    let org_value = org_config
+        .zip(field.organization_override)
+        .and_then(|(org_config, org_override)| (org_override)(org_config));
+
+    Some(CurrentSettingsValue {
+        disabled: org_value.is_some(),
+        value: org_value.unwrap_or(&value),
+    })
 }
 
 fn render_text_field<T: From<String> + Into<String> + AsRef<str> + Clone>(
     field: SettingField<T>,
     file: SettingsUiFile,
     metadata: Option<&SettingsFieldMetadata>,
-    title: SharedString,
-    description: SharedString,
+    title: &'static str,
+    description: &'static str,
     _window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -4641,9 +5075,15 @@ fn render_text_field<T: From<String> + Into<String> + AsRef<str> + Clone>(
         )
         .on_confirm({
             move |new_text, window, cx| {
-                update_settings_file(file.clone(), window, cx, move |settings, app| {
-                    (field.write)(settings, new_text.map(Into::into), app);
-                })
+                update_settings_file(
+                    file.clone(),
+                    field.json_path,
+                    window,
+                    cx,
+                    move |settings, app| {
+                        (field.write)(settings, new_text.map(Into::into), app);
+                    },
+                )
                 .log_err(); // todo(settings_ui) don't log err
             }
         })
@@ -4654,14 +5094,15 @@ fn render_toggle_button<B: Into<bool> + From<bool> + Copy>(
     field: SettingField<B>,
     file: SettingsUiFile,
     _metadata: Option<&SettingsFieldMetadata>,
-    title: SharedString,
-    description: SharedString,
+    title: &'static str,
+    description: &'static str,
     _window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let value = get_current_value(&SettingsStore::global(cx), &file, &field)
-        .copied()
-        .unwrap_or(false.into());
+    let value = get_current_value(&SettingsStore::global(cx), &file, &field, cx);
+    let (value, disabled) = value
+        .map(|current_value| (*current_value.value, current_value.disabled))
+        .unwrap_or((false.into(), false));
 
     let toggle_state = if value.into() {
         ToggleState::Selected
@@ -4675,10 +5116,13 @@ fn render_toggle_button<B: Into<bool> + From<bool> + Copy>(
         .when(!description.is_empty(), |this| {
             this.aria_description(description)
         })
+        .disabled(disabled)
         .on_click({
             move |state, window, cx| {
+                telemetry::event!("Settings Change", setting = field.json_path, type = file.setting_type());
+
                 let state = *state == ui::ToggleState::Selected;
-                update_settings_file(file.clone(), window, cx, move |settings, app| {
+                update_settings_file(file.clone(), field.json_path, window, cx, move |settings, app| {
                     (field.write)(settings, Some(state.into()), app);
                 })
                 .log_err(); // todo(settings_ui) don't log err
@@ -4687,43 +5131,17 @@ fn render_toggle_button<B: Into<bool> + From<bool> + Copy>(
         .into_any_element()
 }
 
-fn render_activity_bar_icon_size(
-    field: SettingField<settings::ActivityBarIconSize>,
-    file: SettingsUiFile,
-    _metadata: Option<&SettingsFieldMetadata>,
-    title: SharedString,
-    description: SharedString,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    let ui_font_size = f32::from(ThemeSettings::get_global(cx).ui_font_size(cx));
-    let default = settings::ActivityBarIconSize((ui_font_size * 1.25).clamp(12., 48.));
-    render_number_field_with_default(field, file, title, description, default, window, cx)
-}
-
 fn render_editable_number_field<T: NumberFieldType + Send + Sync>(
     field: SettingField<T>,
     file: SettingsUiFile,
     _metadata: Option<&SettingsFieldMetadata>,
-    title: SharedString,
-    description: SharedString,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    render_number_field_with_default(field, file, title, description, T::min_value(), window, cx)
-}
-
-fn render_number_field_with_default<T: NumberFieldType + Send + Sync>(
-    field: SettingField<T>,
-    file: SettingsUiFile,
-    title: SharedString,
-    description: SharedString,
-    default: T,
+    title: &'static str,
+    description: &'static str,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let (_, value) = SettingsStore::global(cx).get_value_from_file(file.to_settings(), field.pick);
-    let value = value.copied().unwrap_or(default);
+    let value = value.copied().unwrap_or_else(T::min_value);
 
     let id = field
         .json_path
@@ -4740,9 +5158,15 @@ fn render_number_field_with_default<T: NumberFieldType + Send + Sync>(
         .on_change({
             move |value, window, cx| {
                 let value = *value;
-                update_settings_file(file.clone(), window, cx, move |settings, app| {
-                    (field.write)(settings, Some(value), app);
-                })
+                update_settings_file(
+                    file.clone(),
+                    field.json_path,
+                    window,
+                    cx,
+                    move |settings, app| {
+                        (field.write)(settings, Some(value), app);
+                    },
+                )
                 .log_err(); // todo(settings_ui) don't log err
             }
         })
@@ -4753,8 +5177,8 @@ fn render_dropdown<T>(
     field: SettingField<T>,
     file: SettingsUiFile,
     metadata: Option<&SettingsFieldMetadata>,
-    title: SharedString,
-    description: SharedString,
+    title: &'static str,
+    description: &'static str,
     _window: &mut Window,
     cx: &mut App,
 ) -> AnyElement
@@ -4767,23 +5191,25 @@ where
         .and_then(|metadata| metadata.should_do_titlecase)
         .unwrap_or(true);
 
-    let current_value = get_current_value(&SettingsStore::global(cx), &file, &field)
-        .copied()
-        .unwrap_or(variants()[0]);
+    let current_value = get_current_value(&SettingsStore::global(cx), &file, &field, cx);
+    let (current_value, disabled) = current_value
+        .map(|current_value| (*current_value.value, current_value.disabled))
+        .unwrap_or((variants()[0], false));
 
-    let labels = labels()
-        .iter()
-        .map(|label| setting_value_label(label, should_do_titlecase))
-        .collect::<Rc<[_]>>();
-
-    EnumVariantDropdown::new("dropdown", current_value, variants(), labels, {
+    EnumVariantDropdown::new("dropdown", current_value, variants(), labels(), {
         move |value, window, cx| {
             if value == current_value {
                 return;
             }
-            update_settings_file(file.clone(), window, cx, move |settings, app| {
-                (field.write)(settings, Some(value), app);
-            })
+            update_settings_file(
+                file.clone(),
+                field.json_path,
+                window,
+                cx,
+                move |settings, app| {
+                    (field.write)(settings, Some(value), app);
+                },
+            )
             .log_err(); // todo(settings_ui) don't log err
         }
     })
@@ -4791,7 +5217,9 @@ where
     .when(!description.is_empty(), |this| {
         this.aria_description(description)
     })
+    .disabled(disabled)
     .tab_index(0)
+    .title_case(should_do_titlecase)
     .into_any_element()
 }
 
@@ -4830,8 +5258,8 @@ fn render_font_picker(
     field: SettingField<settings::FontFamilyName>,
     file: SettingsUiFile,
     _metadata: Option<&SettingsFieldMetadata>,
-    title: SharedString,
-    description: SharedString,
+    title: &'static str,
+    description: &'static str,
     _window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -4862,9 +5290,15 @@ fn render_font_picker(
                 font_picker(
                     current_value,
                     move |font_name, window, cx| {
-                        update_settings_file(file.clone(), window, cx, move |settings, app| {
-                            (field.write)(settings, Some(font_name.to_string().into()), app);
-                        })
+                        update_settings_file(
+                            file.clone(),
+                            field.json_path,
+                            window,
+                            cx,
+                            move |settings, app| {
+                                (field.write)(settings, Some(font_name.to_string().into()), app);
+                            },
+                        )
                         .log_err(); // todo(settings_ui) don't log err
                     },
                     window,
@@ -4885,8 +5319,8 @@ fn render_theme_picker(
     field: SettingField<settings::ThemeName>,
     file: SettingsUiFile,
     _metadata: Option<&SettingsFieldMetadata>,
-    title: SharedString,
-    description: SharedString,
+    title: &'static str,
+    description: &'static str,
     _window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -4913,13 +5347,19 @@ fn render_theme_picker(
                 theme_picker(
                     current_value,
                     move |theme_name, window, cx| {
-                        update_settings_file(file.clone(), window, cx, move |settings, app| {
-                            (field.write)(
-                                settings,
-                                Some(settings::ThemeName(theme_name.into())),
-                                app,
-                            );
-                        })
+                        update_settings_file(
+                            file.clone(),
+                            field.json_path,
+                            window,
+                            cx,
+                            move |settings, app| {
+                                (field.write)(
+                                    settings,
+                                    Some(settings::ThemeName(theme_name.into())),
+                                    app,
+                                );
+                            },
+                        )
                         .log_err(); // todo(settings_ui) don't log err
                     },
                     window,
@@ -4940,8 +5380,8 @@ fn render_icon_theme_picker(
     field: SettingField<settings::IconThemeName>,
     file: SettingsUiFile,
     _metadata: Option<&SettingsFieldMetadata>,
-    title: SharedString,
-    description: SharedString,
+    title: &'static str,
+    description: &'static str,
     _window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
@@ -4968,13 +5408,19 @@ fn render_icon_theme_picker(
                 icon_theme_picker(
                     current_value,
                     move |theme_name, window, cx| {
-                        update_settings_file(file.clone(), window, cx, move |settings, app| {
-                            (field.write)(
-                                settings,
-                                Some(settings::IconThemeName(theme_name.into())),
-                                app,
-                            );
-                        })
+                        update_settings_file(
+                            file.clone(),
+                            field.json_path,
+                            window,
+                            cx,
+                            move |settings, app| {
+                                (field.write)(
+                                    settings,
+                                    Some(settings::IconThemeName(theme_name.into())),
+                                    app,
+                                );
+                            },
+                        )
                         .log_err(); // todo(settings_ui) don't log err
                     },
                     window,
@@ -4995,6 +5441,9 @@ fn render_icon_theme_picker(
 pub mod test {
 
     use super::*;
+    use credentials_provider::test_support::FakeCredentialsProvider;
+    use language_model::{ApiKeyState, EnvVar, LanguageModelProviderState, LanguageModelRegistry};
+    use language_models::provider::open_ai_compatible::OpenAiCompatibleLanguageModelProvider;
 
     impl SettingsWindow {
         fn navbar_entry(&self) -> usize {
@@ -5022,7 +5471,6 @@ pub mod test {
                 navbar_scroll_handle: UniformListScrollHandle::default(),
                 navbar_focus_subscriptions: Vec::default(),
                 filter_table: Vec::default(),
-                pages_with_feature_off: Vec::new(),
                 has_query: false,
                 content_handles: Vec::default(),
                 search_task: None,
@@ -5044,8 +5492,22 @@ pub mod test {
                 files_focus_handle: cx.focus_handle(),
                 search_index: None,
                 list_state: ListState::new(0, gpui::ListAlignment::Top, px(0.0)),
+                bottom_spacer_height: px(0.),
+                shown_errors: HashSet::default(),
+                hidden_deleted_skill_directory_paths: HashSet::default(),
                 regex_validation_error: None,
+                sandbox_host_validation_error: None,
                 last_copied_link_path: None,
+                provider_configuration_views: HashMap::default(),
+                configuring_provider: None,
+                last_copied_skill_directory_path: None,
+                llm_provider_form: None,
+                llm_provider_add_focus_handle: cx.focus_handle(),
+                mcp_server_form: None,
+                mcp_add_server_focus_handle: cx.focus_handle(),
+                custom_agent_form: None,
+                external_agent_add_focus_handle: cx.focus_handle(),
+                skill_creator_page: None,
             }
         }
     }
@@ -5066,6 +5528,7 @@ pub mod test {
         theme_settings::init(theme::LoadThemes::JustBase, cx);
         editor::init(cx);
         menu::init();
+        language_model::init(cx);
     }
 
     fn parse(input: &'static str, window: &mut Window, cx: &mut App) -> SettingsWindow {
@@ -5148,7 +5611,6 @@ pub mod test {
             navbar_scroll_handle: UniformListScrollHandle::default(),
             navbar_focus_subscriptions: vec![],
             filter_table: vec![],
-            pages_with_feature_off: Vec::new(),
             sub_page_stack: vec![],
             opening_link: false,
             has_query: false,
@@ -5170,8 +5632,22 @@ pub mod test {
             files_focus_handle: cx.focus_handle(),
             search_index: None,
             list_state: ListState::new(0, gpui::ListAlignment::Top, px(0.0)),
+            bottom_spacer_height: px(0.),
+            shown_errors: HashSet::default(),
+            hidden_deleted_skill_directory_paths: HashSet::default(),
             regex_validation_error: None,
+            sandbox_host_validation_error: None,
             last_copied_link_path: None,
+            provider_configuration_views: HashMap::default(),
+            configuring_provider: None,
+            last_copied_skill_directory_path: None,
+            llm_provider_form: None,
+            llm_provider_add_focus_handle: cx.focus_handle(),
+            mcp_server_form: None,
+            mcp_add_server_focus_handle: cx.focus_handle(),
+            custom_agent_form: None,
+            external_agent_add_focus_handle: cx.focus_handle(),
+            skill_creator_page: None,
         };
 
         settings_window.build_filter_table();
@@ -5236,6 +5712,689 @@ pub mod test {
                 });
             }
         };
+    }
+
+    #[gpui::test]
+    fn scroll_selection_requires_a_visible_header(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let settings_window = cx.update(|window, cx| {
+            register_settings(cx);
+            cx.new(|cx| {
+                let mut settings_window = parse("v Test\n- First*\n- Last", window, cx);
+                settings_window.build_content_handles(window, cx);
+                settings_window.list_state =
+                    ListState::new(0, gpui::ListAlignment::Top, px(0.)).measure_all();
+                settings_window.reset_list_state();
+                settings_window
+            })
+        });
+        let list_state =
+            settings_window.read_with(cx, |settings_window, _| settings_window.list_state.clone());
+        let view = cx.update(|_, cx| cx.new(|_| TestSettingsPage(settings_window.clone())));
+        draw_settings_page(&view, px(400.), px(400.), cx);
+        let first_header_height = list_state.bounds_for_item(1).unwrap().size.height;
+        for (height, header_top, expected_entry) in [
+            (px(0.), px(22.), 1),
+            (px(20.), px(22.), 1),
+            (px(22.), px(22.), 1),
+            (px(23.), px(22.), 2),
+            (px(40.), px(24.), 2),
+            (px(40.), px(25.), 1),
+        ] {
+            list_state.scroll_to(gpui::ListOffset {
+                item_ix: 1,
+                offset_in_item: first_header_height - header_top,
+            });
+            draw_settings_page(&view, px(400.), height, cx);
+            let viewport = list_state.viewport_bounds();
+            let last_header = list_state.bounds_for_item(2).unwrap();
+            assert_eq!(viewport.size.height, height);
+            assert_eq!(last_header.top() - viewport.top(), header_top);
+            settings_window.read_with(cx, |settings_window, _| {
+                assert_eq!(settings_window.navbar_entry, expected_entry);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn scroll_selection_tracks_reflow_without_spacer_changes(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+            register_settings(cx);
+            let setting = || {
+                test_action_link(
+                    "Setting",
+                    Some("A setting with a long description. ".repeat(100)),
+                )
+            };
+            settings_window_with_items(
+                vec![
+                    SettingsPageItem::SectionHeader("First"),
+                    setting(),
+                    SettingsPageItem::SectionHeader("Last"),
+                    setting(),
+                ],
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(px(900.), px(500.)));
+        cx.run_until_parked();
+        let list_state =
+            settings_window.read_with(cx, |settings_window, _| settings_window.list_state.clone());
+        let first_setting_height = list_state.bounds_for_item(2).unwrap().size.height;
+        assert!(first_setting_height > list_state.viewport_bounds().size.height);
+        settings_window.update(cx, |settings_window, cx| {
+            assert_eq!(settings_window.bottom_spacer_height, px(0.));
+            list_state.scroll_to(gpui::ListOffset {
+                item_ix: 2,
+                offset_in_item: first_setting_height - px(22.),
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            list_state.bounds_for_item(3).unwrap().top() - list_state.viewport_bounds().top(),
+            px(22.)
+        );
+        settings_window.read_with(cx, |settings_window, _| {
+            assert_eq!(settings_window.navbar_entry, 2);
+        });
+
+        for (width, expected_entry) in [(px(600.), 1), (px(900.), 2)] {
+            cx.simulate_resize(gpui::size(width, px(500.)));
+            cx.run_until_parked();
+            let header_bounds = list_state.bounds_for_item(3).unwrap();
+            let viewport = list_state.viewport_bounds();
+            if width == px(600.) {
+                assert!(header_bounds.top() > viewport.bottom());
+            } else {
+                assert_eq!(header_bounds.top() - viewport.top(), px(22.));
+            }
+            settings_window.read_with(cx, |settings_window, _| {
+                assert_eq!(settings_window.bottom_spacer_height, px(0.));
+                assert_eq!(settings_window.navbar_entry, expected_entry);
+            });
+        }
+
+        let last_height = list_state.bounds_for_item(4).unwrap().size.height;
+        settings_window.update(cx, |_, cx| {
+            list_state.scroll_to(gpui::ListOffset {
+                item_ix: 4,
+                offset_in_item: last_height / 4.,
+            });
+            cx.notify();
+        });
+        assert_eq!(
+            list_state.logical_scroll_top().offset_in_item,
+            last_height / 4.
+        );
+        settings_window.update(cx, |settings_window, cx| {
+            settings_window.pages[0].items[3] = test_action_link(
+                "Setting",
+                Some("A setting with a long description. ".repeat(200)),
+            );
+            list_state.remeasure();
+            cx.notify();
+        });
+        let resized_height = list_state.bounds_for_item(4).unwrap().size.height;
+        assert!(resized_height > last_height);
+        assert_eq!(list_state.logical_scroll_top().item_ix, 4);
+        assert_eq!(
+            list_state.logical_scroll_top().offset_in_item,
+            resized_height / 4.
+        );
+    }
+
+    #[gpui::test]
+    fn tab_in_last_setting_keeps_focused_control_visible(cx: &mut gpui::TestAppContext) {
+        let control_handles = Rc::new(RefCell::new(HashMap::<&'static str, FocusHandle>::new()));
+        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+            register_settings(cx);
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state, cx);
+            cx.default_global::<SettingFieldRenderer>()
+                .add_basic_renderer::<bool>({
+                    let control_handles = control_handles.clone();
+                    move |field, file, metadata, title, description, window, cx| {
+                        let focus_handle = control_handles
+                            .borrow_mut()
+                            .entry(title)
+                            .or_insert_with(|| cx.focus_handle())
+                            .clone();
+                        div()
+                            .id("test-switch-bounds")
+                            .track_focus(&focus_handle)
+                            .debug_selector(move || title.to_string())
+                            .child(render_toggle_button(
+                                field,
+                                file,
+                                metadata,
+                                title,
+                                description,
+                                window,
+                                cx,
+                            ))
+                            .into_any_element()
+                    }
+                });
+            let git_integration = page_data::settings_data(cx)
+                .into_iter()
+                .flat_map(|page| Vec::from(page.items))
+                .find(|item| match item {
+                    SettingsPageItem::DynamicItem(item) => {
+                        item.discriminant.title == "Disable Git Integration"
+                    }
+                    _ => false,
+                })
+                .unwrap();
+            let mut settings_window = settings_window_with_items(
+                vec![
+                    SettingsPageItem::SectionHeader("First"),
+                    test_action_link(
+                        "Preceding setting",
+                        Some("A setting with a long description. ".repeat(100)),
+                    ),
+                    SettingsPageItem::SectionHeader("Last"),
+                    git_integration,
+                    SettingsPageItem::SectionHeader("Hidden"),
+                ],
+                window,
+                cx,
+            );
+            settings_window.filter_table[0][4] = false;
+            settings_window.reset_list_state();
+            settings_window.setup_navbar_focus_subscriptions(window, cx);
+            window.activate_window();
+            settings_window
+        });
+        let list_state = settings_window.read_with(cx, |settings_window, _| {
+            assert_eq!(settings_window.visible_page_items().count(), 4);
+            assert_eq!(settings_window.list_state.item_count(), 6);
+            settings_window.list_state.clone()
+        });
+        for (height, clipped) in [(500., false), (500., true), (260., true)] {
+            cx.simulate_resize(gpui::size(px(900.), px(height)));
+            cx.run_until_parked();
+            settings_window.update(cx, |_, cx| {
+                list_state.scroll_to_reveal_item(4);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let viewport = list_state.viewport_bounds();
+            if clipped {
+                let status_bounds = cx.debug_bounds("Enable Git Status").unwrap();
+                settings_window.update(cx, |_, cx| {
+                    list_state.scroll_by(status_bounds.bottom() - viewport.bottom() + px(1.));
+                    cx.notify();
+                });
+                cx.run_until_parked();
+            }
+            let status_handle = control_handles.borrow()["Enable Git Status"].clone();
+            let diff_handle = control_handles.borrow()["Enable Git Diff"].clone();
+            cx.update(|window, cx| {
+                status_handle.focus(window, cx);
+                window.focus_next(cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| assert!(status_handle.contains_focused(window, cx)));
+            let status_bounds = cx.debug_bounds("Enable Git Status").unwrap();
+            let initial_row_bounds = list_state.bounds_for_item(4).unwrap();
+            let initial_offset = list_state.scroll_px_offset_for_scrollbar();
+            assert!(status_bounds.top() >= viewport.top());
+            assert!(status_bounds.bottom() <= viewport.bottom());
+            if clipped {
+                assert_eq!(status_bounds.bottom(), viewport.bottom() - px(1.));
+                assert!(cx.debug_bounds("Enable Git Diff").unwrap().top() > viewport.bottom());
+            } else {
+                assert!(initial_row_bounds.top() >= viewport.top());
+                assert_eq!(initial_row_bounds.bottom(), viewport.bottom());
+            }
+            if height == 260. {
+                assert!(initial_row_bounds.size.height > viewport.size.height);
+            }
+
+            cx.dispatch_action(menu::SelectNext);
+            if !clipped {
+                assert_eq!(list_state.scroll_px_offset_for_scrollbar(), initial_offset);
+            }
+            for _ in 0..2 {
+                cx.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                });
+                cx.run_until_parked();
+            }
+            cx.update(|window, cx| assert!(diff_handle.contains_focused(window, cx)));
+            let diff_bounds = cx.debug_bounds("Enable Git Diff").unwrap();
+            assert_eq!(
+                list_state.bounds_for_item(4).unwrap().bottom(),
+                viewport.bottom()
+            );
+            assert!(diff_bounds.top() >= viewport.top());
+            assert!(diff_bounds.bottom() <= viewport.bottom());
+            if !clipped {
+                assert_eq!(list_state.scroll_px_offset_for_scrollbar(), initial_offset);
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn last_setting_preserves_focused_input_across_reflow(cx: &mut gpui::TestAppContext) {
+        let editors = Rc::new(RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            cx.observe_new({
+                let editors = editors.clone();
+                move |_: &mut Editor, _, cx| editors.borrow_mut().push(cx.weak_entity())
+            })
+        });
+        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+            register_settings(cx);
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state, cx);
+            cx.default_global::<SettingFieldRenderer>()
+                .add_basic_renderer::<String>(render_text_field);
+            let setting = page_data::settings_data(cx)
+                .into_iter()
+                .flat_map(|page| Vec::from(page.items))
+                .find(|item| match item {
+                    SettingsPageItem::SettingItem(item) => item.title == "Fallback Branch Name",
+                    _ => false,
+                })
+                .unwrap();
+            window.activate_window();
+            settings_window_with_items(
+                vec![SettingsPageItem::SectionHeader("Last"), setting],
+                window,
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(px(900.), px(500.)));
+        let search_bar =
+            settings_window.read_with(cx, |settings_window, _| settings_window.search_bar.clone());
+        let editor = editors
+            .borrow()
+            .iter()
+            .filter_map(WeakEntity::upgrade)
+            .find(|editor| editor != &search_bar)
+            .unwrap();
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.focus_handle(cx).focus(window, cx);
+            editor.set_text("unsaved-branch-name", window, cx);
+        });
+        for (width, height) in [(600., 300.), (900., 600.), (600., 500.)] {
+            cx.simulate_resize(gpui::size(px(width), px(height)));
+            settings_window.update(cx, |settings_window, cx| {
+                settings_window.list_state.remeasure();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert_eq!(editors.borrow().len(), 2);
+            editor.update_in(cx, |editor, window, cx| {
+                assert!(editor.is_focused(window));
+                assert_eq!(editor.text(cx), "unsaved-branch-name");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn search_navigation_reaches_last_section(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+            register_settings(cx);
+            let mut settings_window =
+                parse("v First*\n- One\nv Second\n- First\n- Last", window, cx);
+            let setting = |title, repetitions| {
+                test_action_link(
+                    title,
+                    Some("Tall content for the preceding section. ".repeat(repetitions)),
+                )
+            };
+            settings_window.pages[0].items = vec![
+                SettingsPageItem::SectionHeader("One"),
+                setting("Initial setting", 100),
+            ]
+            .into_boxed_slice();
+            settings_window.pages[1].items = vec![
+                SettingsPageItem::SectionHeader("First"),
+                setting("Last setting", 30),
+                SettingsPageItem::SectionHeader("Last"),
+                setting("Last setting", 0),
+            ]
+            .into_boxed_slice();
+            settings_window.build_filter_table();
+            settings_window.build_navbar(cx);
+            settings_window.navbar_entries[2].expanded = true;
+            settings_window.build_content_handles(window, cx);
+            settings_window.build_search_index();
+            settings_window.list_state =
+                ListState::new(0, gpui::ListAlignment::Top, px(0.)).measure_all();
+            settings_window.reset_list_state();
+            settings_window
+        });
+        cx.simulate_resize(gpui::size(px(900.), px(500.)));
+        cx.run_until_parked();
+        settings_window.update_in(cx, |settings_window, window, cx| {
+            settings_window
+                .search_bar
+                .update(cx, |editor, cx| editor.set_text("last", window, cx));
+            settings_window.update_matches(cx);
+        });
+        cx.run_until_parked();
+        settings_window.read_with(cx, |settings_window, _| {
+            assert_eq!(settings_window.navbar_entry, 4);
+            let header = settings_window.list_state.bounds_for_item(3).unwrap();
+            assert_eq!(
+                header.top(),
+                settings_window.list_state.viewport_bounds().top()
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn navbar_selection_follows_content_scroll(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            register_settings(cx);
+            let mut settings_window = parse(
+                r"
+                > General
+                - General
+                v Window & Layout*
+                - Status Bar
+                - Title Bar
+                - Tab Bar
+                ",
+                window,
+                cx,
+            );
+            let setting = || test_action_link("Setting", None);
+            settings_window.pages[1].items = vec![
+                SettingsPageItem::SectionHeader("Status Bar"),
+                setting(),
+                SettingsPageItem::SectionHeader("Title Bar"),
+                setting(),
+                SettingsPageItem::SectionHeader("Tab Bar"),
+                setting(),
+            ]
+            .into_boxed_slice();
+            settings_window.build_filter_table();
+            settings_window.build_navbar(cx);
+            settings_window.navbar_entries[2].expanded = true;
+            settings_window.reset_list_state();
+
+            for (list_index, expected_entry) in [(0, 3), (2, 3), (3, 4), (4, 4), (6, 5), (1, 3)] {
+                settings_window.list_state.scroll_to(gpui::ListOffset {
+                    item_ix: list_index,
+                    offset_in_item: px(0.),
+                });
+                settings_window.update_navbar_entry_from_scroll_position(window);
+                assert_eq!(settings_window.navbar_entry, expected_entry);
+            }
+
+            settings_window.filter_table[1][..2].fill(false);
+            settings_window.reset_list_state();
+            settings_window.update_navbar_entry_from_scroll_position(window);
+            assert_eq!(settings_window.navbar_entry, 4);
+
+            settings_window.navbar_entries[2].expanded = false;
+            settings_window.update_navbar_entry_from_scroll_position(window);
+            assert_eq!(settings_window.navbar_entry, 2);
+
+            settings_window.has_query = true;
+            settings_window.update_navbar_entry_from_scroll_position(window);
+            assert_eq!(settings_window.navbar_entry, 4);
+
+            settings_window.sub_page_stack.push(SubPage::new(
+                SubPageLink {
+                    title: "Details".into(),
+                    r#type: SubPageType::Other,
+                    description: None,
+                    search_aliases: &[],
+                    json_path: None,
+                    in_json: false,
+                    files: USER,
+                    render: |_, _, _, _| gpui::Empty.into_any_element(),
+                },
+                "Title Bar".into(),
+            ));
+            settings_window.list_state.scroll_to(gpui::ListOffset {
+                item_ix: 3,
+                offset_in_item: px(0.),
+            });
+            settings_window.update_navbar_entry_from_scroll_position(window);
+            assert_eq!(settings_window.navbar_entry, 4);
+            settings_window.sub_page_stack.clear();
+
+            settings_window.filter_table[1].fill(false);
+            settings_window.reset_list_state();
+            settings_window.update_navbar_entry_from_scroll_position(window);
+            assert_eq!(settings_window.navbar_entry, 2);
+        });
+    }
+
+    #[gpui::test]
+    fn settings_content_keeps_a_visible_viewport(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let settings_window = cx.update(|window, cx| {
+            register_settings(cx);
+            cx.new(|cx| {
+                settings_window_with_items(
+                    vec![
+                        SettingsPageItem::SectionHeader("First"),
+                        SettingsPageItem::SectionHeader("Last"),
+                        test_action_link(
+                            "Last setting",
+                            Some(
+                                "A long setting description that wraps as the window narrows. "
+                                    .repeat(8),
+                            ),
+                        ),
+                    ],
+                    window,
+                    cx,
+                )
+            })
+        });
+        let list_state =
+            settings_window.read_with(cx, |settings_window, _| settings_window.list_state.clone());
+        let view = cx.update(|_, cx| cx.new(|_| TestSettingsPage(settings_window.clone())));
+        draw_settings_page(&view, px(400.), px(700.), cx);
+        let last_height = list_state.bounds_for_item(3).unwrap().size.height;
+        draw_settings_page(&view, px(400.), px(600.) + last_height * 2., cx);
+        list_state.scroll_to(gpui::ListOffset {
+            item_ix: 3,
+            offset_in_item: px(0.),
+        });
+        draw_settings_page(&view, px(400.), px(600.) + last_height * 2., cx);
+        draw_settings_page(&view, px(400.), px(600.) + last_height, cx);
+        cx.simulate_event(gpui::ScrollEvent {
+            position: point(px(200.), px(100.)),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), -last_height)),
+            ..gpui::ScrollEvent::default()
+        });
+        draw_settings_page(&view, px(400.), px(600.), cx);
+        let viewport = list_state.viewport_bounds();
+        let last_item = list_state.bounds_for_item(3).unwrap();
+        assert_eq!(last_item.top(), viewport.top());
+        assert_eq!(last_item.size.height, last_height);
+        assert_eq!(
+            list_state.bounds_for_item(4).unwrap().bottom(),
+            viewport.bottom()
+        );
+        list_state.scroll_to(gpui::ListOffset::default());
+
+        for (width, height) in [
+            (px(400.), px(400.)),
+            (px(400.), px(250.)),
+            (px(400.), px(600.)),
+            (px(200.), px(250.)),
+            (px(900.), px(600.)),
+        ] {
+            draw_settings_page(&view, width, height, cx);
+            let viewport = list_state.viewport_bounds();
+            assert_eq!(viewport.top(), px(40.));
+            assert_eq!(viewport.size.height, height);
+            let count = list_state.item_count();
+            let last_item = list_state.bounds_for_item(count - 2).unwrap();
+            let spacer = list_state.bounds_for_item(count - 1).unwrap();
+            assert_eq!(
+                spacer.size.height,
+                (viewport.size.height - last_item.size.height).max(px(0.))
+            );
+            if width == px(200.) {
+                assert_eq!(spacer.size.height, px(0.));
+            } else if width == px(900.) {
+                assert!(spacer.size.height > px(0.));
+            }
+            list_state.scroll_to(gpui::ListOffset {
+                item_ix: count - 1,
+                offset_in_item: px(0.),
+            });
+            draw_settings_page(&view, width, height, cx);
+            assert_eq!(
+                list_state.bounds_for_item(count - 2).unwrap().bottom() + spacer.size.height,
+                viewport.bottom(),
+            );
+            list_state.scroll_to(gpui::ListOffset::default());
+        }
+
+        draw_settings_page(&view, px(400.), px(1.), cx);
+        let last_item = list_state.bounds_for_item(3).unwrap();
+        assert!(last_item.top() > list_state.viewport_bounds().bottom());
+        settings_window.update(cx, |settings_window, _| {
+            settings_window.pages[0].items[2] = test_action_link(
+                "Last setting",
+                Some("A long setting description that wraps as the window narrows. ".repeat(16)),
+            );
+        });
+        draw_settings_page(&view, px(400.), px(1.), cx);
+        assert!(list_state.bounds_for_item(3).unwrap().size.height > last_item.size.height);
+    }
+
+    #[gpui::test]
+    fn navbar_navigation_reaches_last_section(cx: &mut gpui::TestAppContext) {
+        enum ScrollInput {
+            Wheel,
+            Scrollbar,
+            Keyboard,
+        }
+
+        let cx = cx.add_empty_window();
+        let settings_window = cx.update(|window, cx| {
+            register_settings(cx);
+            cx.new(|cx| {
+                let mut settings_window =
+                    parse("v First*\n- One\nv Second\n- First\n- Last", window, cx);
+                settings_window.build_content_handles(window, cx);
+                settings_window.list_state =
+                    ListState::new(0, gpui::ListAlignment::Top, px(0.)).measure_all();
+                settings_window.reset_list_state();
+                settings_window
+            })
+        });
+        let list_state =
+            settings_window.read_with(cx, |settings_window, _| settings_window.list_state.clone());
+        let view = cx.update(|_, cx| cx.new(|_| TestSettingsPage(settings_window.clone())));
+        for target in [4, 1, 4] {
+            settings_window.update_in(cx, |settings_window, window, cx| {
+                settings_window.open_and_scroll_to_navbar_entry(target, None, false, window, cx);
+            });
+            draw_settings_page(&view, px(400.), px(400.), cx);
+            settings_window.read_with(cx, |settings_window, _| {
+                assert_eq!(settings_window.navbar_entry, target);
+                if target == 4 {
+                    let header = list_state.bounds_for_item(2).unwrap();
+                    assert_eq!(header.top(), list_state.viewport_bounds().top());
+                }
+            });
+        }
+        for input in [
+            ScrollInput::Wheel,
+            ScrollInput::Scrollbar,
+            ScrollInput::Keyboard,
+        ] {
+            list_state.scroll_to(gpui::ListOffset::default());
+            draw_settings_page(&view, px(400.), px(400.), cx);
+            settings_window.update_in(cx, |settings_window, window, cx| {
+                settings_window.scroll_to_content_item(1, window, cx);
+            });
+            let expected_offset = match input {
+                ScrollInput::Wheel => {
+                    cx.simulate_event(gpui::ScrollEvent {
+                        position: point(px(200.), px(100.)),
+                        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-32.))),
+                        ..gpui::ScrollEvent::default()
+                    });
+                    px(-32.)
+                }
+                ScrollInput::Scrollbar => {
+                    list_state.set_offset_from_scrollbar(point(px(0.), px(-32.)));
+                    px(-32.)
+                }
+                ScrollInput::Keyboard => {
+                    list_state.scroll_to_reveal_item(0);
+                    px(0.)
+                }
+            };
+            assert_eq!(
+                list_state.scroll_px_offset_for_scrollbar().y,
+                expected_offset
+            );
+            draw_settings_page(&view, px(400.), px(500.), cx);
+            assert_eq!(
+                list_state.scroll_px_offset_for_scrollbar().y,
+                expected_offset
+            );
+        }
+        settings_window.read_with(cx, |settings_window, _| {
+            assert_eq!(settings_window.navbar_entry, 3)
+        });
+    }
+    #[gpui::test]
+    fn navbar_focus_navigation_reaches_last_section(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+            register_settings(cx);
+            let mut this = parse("v First*\n- One\nv Second\n- First\n- Last", window, cx);
+            this.pages[0].items = vec![
+                SettingsPageItem::SectionHeader("One"),
+                test_action_link(
+                    "Tall final row",
+                    Some("A setting with a long description. ".repeat(8)),
+                ),
+            ]
+            .into_boxed_slice();
+            this.build_filter_table();
+            this.build_content_handles(window, cx);
+            this.list_state = ListState::new(0, gpui::ListAlignment::Top, px(0.)).measure_all();
+            this.reset_list_state();
+            this.setup_navbar_focus_subscriptions(window, cx);
+            window.activate_window();
+            this
+        });
+        cx.simulate_resize(gpui::size(px(900.), px(500.)));
+        cx.run_until_parked();
+        for target in [4, 1, 4] {
+            settings_window.update_in(cx, |settings_window, window, cx| {
+                settings_window.navbar_entries[target]
+                    .focus_handle
+                    .focus(window, cx);
+            });
+            for _ in 0..2 {
+                cx.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                });
+                cx.run_until_parked();
+            }
+            settings_window.read_with(cx, |settings_window, _| {
+                assert_eq!(settings_window.navbar_entry, target);
+                if target == 4 {
+                    let header = settings_window.list_state.bounds_for_item(2).unwrap();
+                    assert_eq!(
+                        header.top(),
+                        settings_window.list_state.viewport_bounds().top()
+                    );
+                }
+            });
+        }
     }
 
     check_navbar_toggle!(
@@ -5790,6 +6949,691 @@ pub mod test {
             );
         });
     }
+
+    #[gpui::test]
+    async fn test_skills_page_scope_switch_updates_displayed_skills(cx: &mut gpui::TestAppContext) {
+        use agent_skills::{
+            ProjectSkillGroup, Skill, SkillScopeId, SkillSource, load_skills_from_directory,
+        };
+        use project::Project;
+        use serde_json::json;
+        use std::path::Path;
+
+        cx.update(|cx| {
+            register_settings(cx);
+        });
+
+        let app_state = cx.update(|cx| {
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state.clone(), cx);
+            app_state
+        });
+
+        let fake_fs = app_state.fs.as_fake();
+
+        fake_fs
+            .insert_tree(
+                "/global-skills",
+                json!({
+                    "global-skill": {
+                        "SKILL.md": "---\nname: global-skill\ndescription: A user level skill\n---\n\nGlobal instructions."
+                    }
+                }),
+            )
+            .await;
+
+        fake_fs
+            .insert_tree(
+                "/project",
+                json!({
+                    ".agents": {
+                        "skills": {
+                            "project-skill": {
+                                "SKILL.md": "---\nname: project-skill\ndescription: A project level skill\n---\n\nProject instructions."
+                            }
+                        }
+                    },
+                    "main.rs": "fn main() {}"
+                }),
+            )
+            .await;
+
+        let project = cx.update(|cx| {
+            Project::local(
+                app_state.client.clone(),
+                app_state.node_runtime.clone(),
+                app_state.user_store.clone(),
+                app_state.languages.clone(),
+                app_state.fs.clone(),
+                None,
+                project::LocalProjectFlags::default(),
+                cx,
+            )
+        });
+
+        let (worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/project", true, cx)
+            })
+            .await
+            .expect("Failed to create worktree");
+        let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+
+        // Load both skills from the fake filesystem the same way the agent
+        // does, then publish them as the global skill index.
+        let fs = app_state.fs.clone();
+        let global_skills: Vec<Skill> =
+            load_skills_from_directory(&fs, Path::new("/global-skills"), SkillSource::Global)
+                .await
+                .into_iter()
+                .map(|result| result.expect("global skill should load"))
+                .collect();
+        let project_skills: Vec<Skill> = load_skills_from_directory(
+            &fs,
+            Path::new("/project/.agents/skills"),
+            SkillSource::ProjectLocal {
+                worktree_id: SkillScopeId(worktree_id.to_usize()),
+                worktree_root_name: "project".into(),
+            },
+        )
+        .await
+        .into_iter()
+        .map(|result| result.expect("project skill should load"))
+        .collect();
+        assert_eq!(global_skills.len(), 1);
+        assert_eq!(project_skills.len(), 1);
+
+        cx.update(|cx| {
+            cx.set_global(SkillIndex {
+                global_skills,
+                project_skills: vec![ProjectSkillGroup {
+                    worktree_id: SkillScopeId(worktree_id.to_usize()),
+                    worktree_root_name: "project".into(),
+                    skills: project_skills,
+                }],
+            });
+        });
+
+        let (_multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| {
+                Workspace::new(
+                    Default::default(),
+                    project.clone(),
+                    app_state.clone(),
+                    window,
+                    cx,
+                )
+            });
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let workspace_handle = cx.window_handle().downcast::<MultiWorkspace>().unwrap();
+
+        cx.run_until_parked();
+
+        let (settings_window, cx) = cx
+            .add_window_view(|window, cx| SettingsWindow::new(Some(workspace_handle), window, cx));
+
+        cx.run_until_parked();
+
+        settings_window.update_in(cx, |settings_window, window, cx| {
+            fn displayed_skill_names(settings_window: &SettingsWindow, cx: &App) -> Vec<String> {
+                crate::pages::displayed_skills(settings_window, cx)
+                    .iter()
+                    .map(|skill| skill.name.to_string())
+                    .collect()
+            }
+
+            assert_eq!(settings_window.current_file, SettingsUiFile::User);
+            assert!(
+                settings_window.navigate_to_sub_page(AGENT_SKILLS_SETTINGS_PATH, window, cx),
+                "Skills sub-page should exist"
+            );
+            assert_eq!(displayed_skill_names(settings_window, cx), ["global-skill"]);
+
+            let project_file_index = settings_window
+                .files
+                .iter()
+                .position(|(file, _)| file.worktree_id() == Some(worktree_id))
+                .expect("project settings file should be listed");
+            settings_window.change_file_in_sub_page(project_file_index, window, cx);
+
+            assert_eq!(
+                settings_window.current_file.worktree_id(),
+                Some(worktree_id)
+            );
+            assert_eq!(
+                settings_window.sub_page_stack.len(),
+                1,
+                "Skills sub-page should stay open when switching scope"
+            );
+            assert_eq!(settings_window.sub_page_stack[0].link.title, "Skills");
+            assert_eq!(
+                displayed_skill_names(settings_window, cx),
+                ["project-skill"]
+            );
+
+            let user_file_index = settings_window
+                .files
+                .iter()
+                .position(|(file, _)| file == &SettingsUiFile::User)
+                .expect("user settings file should be listed");
+            settings_window.change_file_in_sub_page(user_file_index, window, cx);
+
+            assert_eq!(settings_window.current_file, SettingsUiFile::User);
+            assert_eq!(settings_window.sub_page_stack.len(), 1);
+            assert_eq!(displayed_skill_names(settings_window, cx), ["global-skill"]);
+        });
+    }
+
+    /// The project's fs is separate from the host's, so tests can tell which one was used.
+    async fn init_project_skill_test(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<SettingsWindow>,
+        &mut gpui::VisualTestContext,
+        Arc<fs::FakeFs>,
+        Arc<fs::FakeFs>,
+        project::WorktreeId,
+    ) {
+        use project::Project;
+        use serde_json::json;
+
+        cx.update(|cx| {
+            register_settings(cx);
+        });
+        let app_state = cx.update(|cx| {
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state.clone(), cx);
+            app_state
+        });
+
+        let host_fs = app_state.fs.as_fake();
+        host_fs
+            .insert_tree(
+                "/project",
+                json!({ ".agents": { "skills": { "my-skill": { "SKILL.md": "host copy" } } } }),
+            )
+            .await;
+        let project_fs = fs::FakeFs::new(cx.executor());
+        project_fs
+            .insert_tree(
+                "/project",
+                json!({ ".agents": { "skills": { "my-skill": { "SKILL.md": "project copy" } } } }),
+            )
+            .await;
+
+        let project = Project::test(project_fs.clone(), ["/project".as_ref()], cx).await;
+        let worktree_id = project.read_with(cx, |project, cx| {
+            project.worktrees(cx).next().unwrap().read(cx).id()
+        });
+
+        let (_multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| {
+                Workspace::new(
+                    Default::default(),
+                    project.clone(),
+                    app_state.clone(),
+                    window,
+                    cx,
+                )
+            });
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let workspace_handle = cx.window_handle().downcast::<MultiWorkspace>().unwrap();
+        cx.run_until_parked();
+
+        let (settings_window, cx) = cx
+            .add_window_view(|window, cx| SettingsWindow::new(Some(workspace_handle), window, cx));
+        cx.run_until_parked();
+
+        (settings_window, cx, project_fs, host_fs, worktree_id)
+    }
+
+    fn project_skill(worktree_id: project::WorktreeId, name: &str) -> agent_skills::Skill {
+        let directory_path = PathBuf::from(format!("/project/.agents/skills/{name}"));
+        agent_skills::Skill {
+            name: name.to_string(),
+            description: String::new(),
+            source: agent_skills::SkillSource::ProjectLocal {
+                worktree_id: agent_skills::SkillScopeId(worktree_id.to_usize()),
+                worktree_root_name: "project".into(),
+            },
+            skill_file_path: directory_path.join("SKILL.md"),
+            directory_path,
+            load_warnings: Vec::new(),
+            disable_model_invocation: false,
+            embedded_body: None,
+        }
+    }
+
+    #[gpui::test]
+    async fn test_project_skill_share_link_reads_through_project(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx, _project_fs, _host_fs, worktree_id) =
+            init_project_skill_test(cx).await;
+        let skill = project_skill(worktree_id, "my-skill");
+
+        settings_window
+            .update(cx, |settings_window, cx| {
+                crate::pages::copy_skill_share_link(&skill, settings_window, cx)
+            })
+            .await;
+
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(agent_skills::encode_skill_share_link("project copy"))
+        );
+        settings_window.read_with(cx, |settings_window, _| {
+            assert_eq!(
+                settings_window.last_copied_skill_directory_path,
+                Some(skill.directory_path.clone())
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_project_skill_delete_trashes_through_project(cx: &mut gpui::TestAppContext) {
+        use fs::Fs as _;
+
+        let (settings_window, cx, project_fs, host_fs, worktree_id) =
+            init_project_skill_test(cx).await;
+        let skill = project_skill(worktree_id, "my-skill");
+
+        settings_window
+            .update(cx, |settings_window, cx| {
+                crate::pages::trash_skill(&skill, settings_window, cx)
+            })
+            .await;
+
+        assert!(!project_fs.is_dir(&skill.directory_path).await);
+        assert!(host_fs.is_dir(&skill.directory_path).await);
+        settings_window.read_with(cx, |settings_window, _| {
+            assert!(
+                settings_window
+                    .hidden_deleted_skill_directory_paths
+                    .contains(&skill.directory_path)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_project_skill_share_link_skips_project_with_same_worktree_id(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        // Shares the project's worktree id but not its path, as a collab project can.
+        let (settings_window, cx, _project_fs, host_fs, worktree_id) =
+            init_project_skill_test(cx).await;
+        host_fs
+            .insert_tree(
+                "/elsewhere",
+                serde_json::json!({ ".agents": { "skills": { "my-skill": { "SKILL.md": "elsewhere copy" } } } }),
+            )
+            .await;
+        let mut skill = project_skill(worktree_id, "my-skill");
+        skill.directory_path = PathBuf::from("/elsewhere/.agents/skills/my-skill");
+        skill.skill_file_path = skill.directory_path.join("SKILL.md");
+
+        settings_window
+            .update(cx, |settings_window, cx| {
+                crate::pages::copy_skill_share_link(&skill, settings_window, cx)
+            })
+            .await;
+
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(agent_skills::encode_skill_share_link("elsewhere copy"))
+        );
+    }
+
+    #[gpui::test]
+    async fn test_project_skill_delete_failure_shows_skill_again(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx, project_fs, _host_fs, worktree_id) =
+            init_project_skill_test(cx).await;
+        let skill = project_skill(worktree_id, "my-skill");
+        project_fs.set_remove_dir_error(&skill.directory_path, "permission denied".into());
+
+        settings_window
+            .update(cx, |settings_window, cx| {
+                crate::pages::trash_skill(&skill, settings_window, cx)
+            })
+            .await;
+
+        settings_window.read_with(cx, |settings_window, _| {
+            assert!(
+                !settings_window
+                    .hidden_deleted_skill_directory_paths
+                    .contains(&skill.directory_path)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_project_skill_delete_keeps_already_deleted_skill_hidden(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (settings_window, cx, _project_fs, _host_fs, worktree_id) =
+            init_project_skill_test(cx).await;
+        let skill = project_skill(worktree_id, "deleted-outside-zed");
+
+        settings_window
+            .update(cx, |settings_window, cx| {
+                crate::pages::trash_skill(&skill, settings_window, cx)
+            })
+            .await;
+
+        settings_window.read_with(cx, |settings_window, _| {
+            assert!(
+                settings_window
+                    .hidden_deleted_skill_directory_paths
+                    .contains(&skill.directory_path)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_open_skill_creator_navigates_to_sub_page(cx: &mut gpui::TestAppContext) {
+        use project::Project;
+
+        cx.update(|cx| {
+            register_settings(cx);
+        });
+
+        let app_state = cx.update(|cx| {
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state.clone(), cx);
+            app_state
+        });
+
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree("/project", serde_json::json!({ "main.rs": "fn main() {}" }))
+            .await;
+
+        let project = cx.update(|cx| {
+            Project::local(
+                app_state.client.clone(),
+                app_state.node_runtime.clone(),
+                app_state.user_store.clone(),
+                app_state.languages.clone(),
+                app_state.fs.clone(),
+                None,
+                project::LocalProjectFlags::default(),
+                cx,
+            )
+        });
+        project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/project", true, cx)
+            })
+            .await
+            .expect("Failed to create worktree");
+
+        let (_multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| {
+                Workspace::new(
+                    Default::default(),
+                    project.clone(),
+                    app_state.clone(),
+                    window,
+                    cx,
+                )
+            });
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let workspace_handle = cx.window_handle().downcast::<MultiWorkspace>().unwrap();
+
+        cx.run_until_parked();
+
+        let (settings_window, cx) = cx
+            .add_window_view(|window, cx| SettingsWindow::new(Some(workspace_handle), window, cx));
+
+        cx.run_until_parked();
+
+        settings_window.update_in(cx, |settings_window, window, cx| {
+            settings_window.navigate_to_skill_creator(
+                pages::SkillCreatorOpenMode::Form,
+                window,
+                cx,
+            );
+        });
+
+        cx.run_until_parked();
+
+        settings_window.read_with(cx, |settings_window, _| {
+            let titles: Vec<_> = settings_window
+                .sub_page_stack
+                .iter()
+                .map(|sub_page| sub_page.link.title.to_string())
+                .collect();
+            assert_eq!(
+                titles,
+                ["Skills", "Create Skill"],
+                "skill creator should be pushed on top of the skills page"
+            );
+            assert!(
+                settings_window.skill_creator_page().is_some(),
+                "skill creator page state should exist"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_open_skill_creator_action_opens_settings_window_at_sub_page(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use project::Project;
+
+        cx.update(|cx| {
+            register_settings(cx);
+            release_channel::init("0.0.0".parse().unwrap(), cx);
+            crate::init(cx);
+        });
+
+        let app_state = cx.update(|cx| {
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state.clone(), cx);
+            app_state
+        });
+
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree("/project", serde_json::json!({ "main.rs": "fn main() {}" }))
+            .await;
+
+        let project = cx.update(|cx| {
+            Project::local(
+                app_state.client.clone(),
+                app_state.node_runtime.clone(),
+                app_state.user_store.clone(),
+                app_state.languages.clone(),
+                app_state.fs.clone(),
+                None,
+                project::LocalProjectFlags::default(),
+                cx,
+            )
+        });
+        project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/project", true, cx)
+            })
+            .await
+            .expect("Failed to create worktree");
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let workspace = cx.new(|cx| {
+                Workspace::new(
+                    Default::default(),
+                    project.clone(),
+                    app_state.clone(),
+                    window,
+                    cx,
+                )
+            });
+            MultiWorkspace::new(workspace, window, cx)
+        });
+
+        cx.run_until_parked();
+
+        // Dispatch the action the way the command palette does: on the
+        // workspace window.
+        multi_workspace.update_in(cx, |_multi_workspace, window, cx| {
+            window.dispatch_action(Box::new(zed_actions::assistant::OpenSkillCreator), cx);
+        });
+
+        cx.run_until_parked();
+
+        let settings_window = cx
+            .update(|_, cx| {
+                cx.windows()
+                    .into_iter()
+                    .find_map(|window| window.downcast::<SettingsWindow>())
+            })
+            .expect("dispatching agent::OpenSkillCreator should open the settings window");
+
+        settings_window
+            .read_with(cx, |settings_window, _| {
+                let titles: Vec<_> = settings_window
+                    .sub_page_stack
+                    .iter()
+                    .map(|sub_page| sub_page.link.title.to_string())
+                    .collect();
+                assert_eq!(
+                    titles,
+                    ["Skills", "Create Skill"],
+                    "skill creator should be pushed on top of the skills page"
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn test_llm_provider_authentication_and_settings_retry(cx: &mut gpui::TestAppContext) {
+        let url = "https://settings-provider.example/v1";
+        let credentials = Arc::new(FakeCredentialsProvider::default());
+        let release = credentials.defer_read(url);
+        let provider = cx.update(|cx| {
+            register_settings(cx);
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state.clone(), cx);
+            let settings = r#"{"language_models":{"openai_compatible":{
+                "settings-retry":{"api_url":"https://settings-provider.example/v1",
+                "available_models":[]}
+            }}}"#;
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(settings, cx)
+                    .expect("provider settings");
+            });
+            let provider = Arc::new(OpenAiCompatibleLanguageModelProvider::new(
+                Arc::from("settings-retry"),
+                app_state.client.http_client(),
+                credentials.clone(),
+                cx,
+            ));
+            let env_var = EnvVar {
+                name: SharedString::from("TEST_SETTINGS_API_KEY"),
+                value: None,
+            };
+            let state = provider.observable_entity().expect("provider state");
+            state.update(cx, |state, _| {
+                state.api_key_state = ApiKeyState::new(SharedString::from(url), env_var);
+            });
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.register_provider(provider.clone(), cx);
+                registry.authenticate_providers(cx);
+            });
+            provider
+        });
+        let (settings_window, cx) =
+            cx.add_window_view(|window, cx| SettingsWindow::new(None, window, cx));
+        cx.run_until_parked();
+        for release in [None, Some(release)] {
+            if let Some(release) = release {
+                release.send(()).expect("authentication remains live");
+                cx.run_until_parked();
+            }
+            cx.cx.update(|cx| {
+                LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                    registry.register_provider(provider.clone(), cx);
+                    registry.authenticate_providers(cx);
+                    registry.authenticate_providers(cx);
+                });
+            });
+            cx.run_until_parked();
+            credentials.assert_reads(&[url]);
+        }
+        cx.cx
+            .update(|cx| open_settings_editor(Some("llm_providers"), None, None, cx));
+        cx.run_until_parked();
+        credentials.assert_reads(&[url; 2]);
+        settings_window.update(cx, |_, cx| cx.notify());
+        cx.draw(
+            point(px(0.), px(0.)),
+            gpui::size(px(1000.), px(700.)),
+            |_, _| settings_window.clone().into_any_element(),
+        );
+        cx.run_until_parked();
+        credentials.assert_reads(&[url; 2]);
+    }
+
+    fn settings_window_with_items(
+        items: Vec<SettingsPageItem>,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) -> SettingsWindow {
+        let mut settings_window = SettingsWindow::test(window, cx);
+        settings_window.pages[0].items = items.into_boxed_slice();
+        settings_window.build_filter_table();
+        settings_window.build_navbar(cx);
+        settings_window.navbar_entries[0].expanded = true;
+        settings_window.build_content_handles(window, cx);
+        settings_window.list_state =
+            ListState::new(0, gpui::ListAlignment::Top, px(0.)).measure_all();
+        settings_window.reset_list_state();
+        settings_window
+    }
+
+    fn test_action_link(title: &'static str, description: Option<String>) -> SettingsPageItem {
+        SettingsPageItem::ActionLink(ActionLink {
+            title: SharedString::from(title),
+            description: description.map(SharedString::from),
+            button_text: SharedString::from("Change"),
+            on_click: Arc::new(|_, _, _| {}),
+            files: USER,
+        })
+    }
+
+    fn draw_settings_page(
+        view: &Entity<TestSettingsPage>,
+        width: Pixels,
+        content_height: Pixels,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        cx.draw(
+            point(px(0.), px(0.)),
+            gpui::size(width, content_height + px(40.)),
+            |_, _| view.clone().into_any_element(),
+        );
+    }
+
+    struct TestSettingsPage(Entity<SettingsWindow>);
+
+    impl Render for TestSettingsPage {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            v_flex()
+                .size_full()
+                .child(div().h(px(40.)).flex_shrink_0())
+                .child(div().flex_1().min_h_0().size_full().child(self.0.update(
+                    cx,
+                    |settings_window, cx| {
+                        settings_window
+                            .render_current_page_items(window, cx)
+                            .into_any_element()
+                    },
+                )))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6156,177 +8000,5 @@ mod project_settings_update_tests {
             "Buffer should not contain the external modification value: {}",
             text
         );
-    }
-}
-
-#[cfg(test)]
-mod translation_tests {
-    use super::*;
-    use crate::components::translated_setting_value;
-
-    const UNTRANSLATED_SETTING_VALUES: &[&str] = &[
-        "Atom",
-        "Cursor",
-        "Emacs",
-        "English",
-        "JetBrains",
-        "Sublime Text",
-        "TextMate",
-        "VSCode",
-        "Aaykra",
-        "简体中文",
-    ];
-
-    static LANGUAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct SimplifiedChinese {
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
-
-    impl SimplifiedChinese {
-        fn enable() -> Self {
-            let lock = LANGUAGE_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            i18n::set_language(i18n::Language::SimplifiedChinese);
-            Self { _lock: lock }
-        }
-    }
-
-    impl Drop for SimplifiedChinese {
-        fn drop(&mut self) {
-            i18n::set_language(i18n::Language::English);
-        }
-    }
-
-    fn settings_pages(cx: &mut gpui::TestAppContext) -> Vec<SettingsPage> {
-        cx.update(|cx| {
-            test::register_settings(cx);
-            AppState::set_global(AppState::test(cx), cx);
-            page_data::settings_data(cx)
-        })
-    }
-
-    fn collect_item_texts(items: &[SettingsPageItem], texts: &mut Vec<&'static str>) {
-        let push_setting = |item: &SettingItem, texts: &mut Vec<&'static str>| {
-            texts.push(item.title);
-            if !item.description.is_empty() {
-                texts.push(item.description);
-            }
-        };
-        for item in items {
-            match item {
-                SettingsPageItem::SectionHeader(header) => texts.push(header),
-                SettingsPageItem::SettingItem(item) => push_setting(item, texts),
-                SettingsPageItem::DynamicItem(dynamic_item) => {
-                    push_setting(&dynamic_item.discriminant, texts);
-                    for item in dynamic_item.fields.iter().flatten() {
-                        push_setting(item, texts);
-                    }
-                }
-                SettingsPageItem::ActionLink(action_link) => {
-                    texts.push(action_link.title);
-                    texts.extend(action_link.description);
-                    texts.push(action_link.button_text);
-                }
-                SettingsPageItem::SubPageLink(_) => {}
-            }
-        }
-    }
-
-    #[gpui::test]
-    fn settings_ui_text_has_simplified_chinese(cx: &mut gpui::TestAppContext) {
-        let pages = settings_pages(cx);
-        let dropdown_labels = cx.update(|cx| {
-            init_renderers(cx);
-            cx.global::<SettingFieldRenderer>().dropdown_labels.clone()
-        });
-
-        let mut texts = Vec::new();
-        for page in &pages {
-            texts.push(page.title);
-            collect_item_texts(&page.items, &mut texts);
-        }
-        collect_item_texts(&page_data::language_settings_data(), &mut texts);
-        collect_item_texts(&page_data::non_editor_language_settings_data(), &mut texts);
-
-        let _simplified_chinese = SimplifiedChinese::enable();
-
-        let mut missing = texts
-            .into_iter()
-            .filter(|text| i18n::lookup(text).is_none())
-            .map(|text| format!("{text:?}"))
-            .collect::<Vec<_>>();
-        for (type_name, labels) in dropdown_labels {
-            for label in labels {
-                if !UNTRANSLATED_SETTING_VALUES.contains(label)
-                    && translated_setting_value(label).is_none()
-                {
-                    missing.push(format!("dropdown value {label:?} of {type_name}"));
-                }
-            }
-        }
-        missing.sort();
-        missing.dedup();
-        assert!(
-            missing.is_empty(),
-            "missing Chinese text:\n{}",
-            missing.join("\n")
-        );
-    }
-
-    #[gpui::test]
-    fn search_matches_chinese_and_english_text(cx: &mut gpui::TestAppContext) {
-        let pages = settings_pages(cx);
-        let _simplified_chinese = SimplifiedChinese::enable();
-        let search_index = SearchIndex::new(&pages);
-
-        let matching_titles = |query: &str| {
-            let query = query.to_lowercase();
-            let query_words = query.split_whitespace().collect::<Vec<_>>();
-            search_index
-                .documents
-                .iter()
-                .filter(|document| document.matches(&query_words))
-                .filter_map(|document| {
-                    let entry = &search_index.key_lut[document.id];
-                    match &pages[entry.page_index].items[entry.item_index] {
-                        SettingsPageItem::SettingItem(item) => Some(item.title),
-                        SettingsPageItem::DynamicItem(item) => Some(item.discriminant.title),
-                        _ => None,
-                    }
-                })
-                .collect::<Vec<_>>()
-        };
-
-        assert!(matching_titles("自动保存").contains(&"Auto Save Mode"));
-        assert!(matching_titles("auto save").contains(&"Auto Save Mode"));
-        assert!(matching_titles("字号").contains(&"Font Size"));
-
-        let english_index = {
-            i18n::set_language(i18n::Language::English);
-            let english_index = SearchIndex::new(&pages);
-            i18n::set_language(i18n::Language::SimplifiedChinese);
-            english_index
-        };
-        let matching_ids = |search_index: &SearchIndex, query: &str| {
-            search_index
-                .documents
-                .iter()
-                .filter(|document| document.matches(&[query]))
-                .map(|document| document.id)
-                .collect::<Vec<_>>()
-        };
-        for query in ["on", "son"] {
-            let english_matches = matching_ids(&english_index, query);
-            let extra_matches = matching_ids(&search_index, query)
-                .into_iter()
-                .filter(|id| !english_matches.contains(id))
-                .collect::<Vec<_>>();
-            assert!(
-                extra_matches.is_empty(),
-                "{query:?} matched more settings in Chinese mode: {extra_matches:?}"
-            );
-        }
     }
 }

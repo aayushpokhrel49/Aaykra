@@ -1,9 +1,7 @@
 use crate::focus_follows_mouse::FocusFollowsMouse as _;
 use crate::persistence::model::DockData;
 use crate::status_bar::HideStatusItem;
-use crate::{
-    ActivityBarSettings, DraggedDock, Event, FocusFollowsMouse, ModalLayer, Pane, WorkspaceSettings,
-};
+use crate::{DraggedDock, Event, ModalLayer, Pane, WorkspaceSettings};
 use crate::{Workspace, status_bar::StatusItemView};
 use anyhow::Context as _;
 use client::proto;
@@ -15,7 +13,6 @@ use gpui::{
     Render, SharedString, StyleRefinement, Styled, Subscription, WeakEntity, Window, deferred, div,
     px,
 };
-use i18n::{n, t};
 use serde::{Deserialize, Serialize};
 use settings::{Settings, SettingsStore, TerminalDockPosition};
 use std::sync::Arc;
@@ -290,7 +287,6 @@ pub struct Dock {
     is_open: bool,
     active_panel_index: Option<usize>,
     focus_handle: FocusHandle,
-    focus_follows_mouse: FocusFollowsMouse,
     restoration: DockRestoreState,
     zoom_layer_open: bool,
     modal_layer: Entity<ModalLayer>,
@@ -366,22 +362,6 @@ impl DockPosition {
             Self::Left => "Left",
             Self::Bottom => "Bottom",
             Self::Right => "Right",
-        }
-    }
-
-    fn close_dock_tooltip(&self) -> SharedString {
-        match self {
-            Self::Left => t!("Close Left Dock"),
-            Self::Bottom => t!("Close Bottom Dock"),
-            Self::Right => t!("Close Right Dock"),
-        }
-    }
-
-    fn dock_here_label(&self) -> SharedString {
-        match self {
-            Self::Left => t!("Dock Left"),
-            Self::Bottom => t!("Dock Bottom"),
-            Self::Right => t!("Dock Right"),
         }
     }
 
@@ -473,7 +453,6 @@ impl Dock {
                 active_panel_index: None,
                 is_open: false,
                 focus_handle: focus_handle.clone(),
-                focus_follows_mouse: WorkspaceSettings::get_global(cx).focus_follows_mouse,
                 _subscriptions: [focus_subscription, zoom_subscription],
                 restoration: DockRestoreState::Restoring { pending: None },
                 zoom_layer_open: false,
@@ -499,6 +478,7 @@ impl Dock {
                 }
                 cx.emit(Event::ZoomChanged);
                 workspace.dismiss_zoomed_items_to_reveal(Some(position), window, cx);
+                workspace.update_active_view_for_followers(window, cx)
             }
         })
         .detach();
@@ -602,14 +582,6 @@ impl Dock {
 
     fn set_open_internal(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         if open != self.is_open {
-            if open
-                && self
-                    .active_panel_entry()
-                    .is_some_and(|entry| !entry.panel.enabled(cx))
-                && let Ok(index) = self.first_enabled_panel_idx(cx)
-            {
-                self.activate_panel_internal(index, window, cx);
-            }
             self.is_open = open;
             if let Some(active_panel) = self.active_panel_entry() {
                 active_panel.panel.set_active(open, window, cx);
@@ -790,8 +762,8 @@ impl Dock {
                             .iter()
                             .position(|entry| entry.panel.panel_id() == Entity::entity_id(panel))
                         {
-                            this.set_open(true, window, cx);
                             this.activate_panel(ix, window, cx);
+                            this.set_open(true, window, cx);
                             window.focus(&panel.read(cx).activation_focus_handle(cx), cx);
                         }
                     }
@@ -975,7 +947,6 @@ impl Dock {
         cx: &mut Context<Self>,
     ) {
         if Some(panel_ix) != self.active_panel_index {
-            let shared_size_state = self.shared_size_state(panel_ix, window, cx);
             if let Some(active_panel) = self.active_panel_entry() {
                 active_panel.panel.set_active(false, window, cx);
             }
@@ -984,79 +955,14 @@ impl Dock {
             if let Some(active_panel) = self.active_panel_entry() {
                 active_panel.panel.set_active(true, window, cx);
             }
-            if let Some(size_state) = shared_size_state {
-                self.resize_all_panels(size_state.size, size_state.flex, window, cx);
-            }
 
             cx.notify();
         }
     }
 
-    /// The size the panel at `panel_ix` should adopt from the currently active
-    /// panel when this dock keeps all of its panels at one size.
-    fn shared_size_state(
-        &self,
-        panel_ix: usize,
-        window: &Window,
-        cx: &App,
-    ) -> Option<PanelSizeState> {
-        if !self.should_resize_all_panels(cx) {
-            return None;
-        }
-        let active_entry = self.active_panel_entry()?;
-        let next_entry = self.panel_entries.get(panel_ix)?;
-        let active_uses_flexible_width =
-            panel_uses_flexible_width(self.position, active_entry.panel.as_ref(), window, cx);
-        let next_uses_flexible_width =
-            panel_uses_flexible_width(self.position, next_entry.panel.as_ref(), window, cx);
-        if active_uses_flexible_width != next_uses_flexible_width {
-            return None;
-        }
-        Some(PanelSizeState {
-            size: Some(
-                active_entry
-                    .size_state
-                    .size
-                    .unwrap_or_else(|| active_entry.panel.default_size(window, cx)),
-            ),
-            flex: active_entry.size_state.flex,
-        })
-    }
-
     pub fn visible_panel(&self) -> Option<&Arc<dyn PanelHandle>> {
         let entry = self.visible_entry()?;
         Some(&entry.panel)
-    }
-
-    pub fn panels(&self) -> impl Iterator<Item = &Arc<dyn PanelHandle>> {
-        self.panel_entries.iter().map(|entry| &entry.panel)
-    }
-
-    /// Returns the action a panel button should dispatch, its tooltip, and whether the
-    /// button is the active one. The active button closes the dock instead of toggling
-    /// the panel.
-    pub(crate) fn panel_button_action(
-        &self,
-        panel_index: usize,
-        icon_tooltip: &'static str,
-        window: &Window,
-        cx: &App,
-    ) -> (Box<dyn Action>, SharedString, bool) {
-        let is_active = Some(panel_index) == self.active_panel_index && self.is_open;
-        if is_active {
-            (
-                self.toggle_action(),
-                self.position.close_dock_tooltip(),
-                true,
-            )
-        } else {
-            let action = self
-                .panel_entries
-                .get(panel_index)
-                .map(|entry| entry.panel.toggle_action(window, cx))
-                .unwrap_or_else(|| self.toggle_action());
-            (action, i18n::translate(icon_tooltip), false)
-        }
     }
 
     pub fn active_panel(&self) -> Option<&Arc<dyn PanelHandle>> {
@@ -1079,6 +985,14 @@ impl Dock {
         } else {
             None
         }
+    }
+
+    /// Panel buttons focus this before dispatching their action. A zoomed panel isn't rendered
+    /// inside its dock, so the dock's own handle would be outside the frame and the action dropped.
+    pub(crate) fn panel_button_focus_handle(&self, window: &Window, cx: &App) -> FocusHandle {
+        self.zoomed_panel(window, cx)
+            .map(|panel| panel.panel_focus_handle(cx))
+            .unwrap_or_else(|| self.focus_handle.clone())
     }
 
     pub fn active_panel_size(&self) -> Option<PanelSizeState> {
@@ -1309,8 +1223,8 @@ impl Dock {
         }
     }
 
-    fn dispatch_context() -> KeyContext {
-        let mut dispatch_context = KeyContext::new_with_defaults();
+    fn dispatch_context(cx: &App) -> KeyContext {
+        let mut dispatch_context = KeyContext::new_with_defaults(cx.platform_info().os);
         dispatch_context.add("Dock");
 
         dispatch_context
@@ -1361,7 +1275,7 @@ impl Dock {
 
 impl Render for Dock {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dispatch_context = Self::dispatch_context();
+        let dispatch_context = Self::dispatch_context(cx);
         if let Some(entry) = self.visible_entry() {
             let position = self.position;
             let create_resize_handle = || {
@@ -1427,7 +1341,7 @@ impl Render for Dock {
                 .id("dock-panel")
                 .key_context(dispatch_context)
                 .track_focus(&self.focus_handle(cx))
-                .focus_follows_mouse(self.focus_follows_mouse, cx)
+                .focus_follows_mouse(WorkspaceSettings::get_global(cx).focus_follows_mouse, cx)
                 .flex()
                 .bg(cx.theme().colors().panel_background)
                 .border_color(cx.theme().colors().border)
@@ -1482,11 +1396,9 @@ impl PanelButtons {
 impl Render for PanelButtons {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dock = self.dock.read(cx);
+        let active_index = dock.active_panel_index;
+        let is_open = dock.is_open;
         let dock_position = dock.position;
-
-        if dock_position != DockPosition::Bottom && ActivityBarSettings::get_global(cx).show {
-            return h_flex();
-        }
 
         let (menu_anchor, menu_attach) = match dock.position {
             DockPosition::Left => (Anchor::BottomLeft, Anchor::TopLeft),
@@ -1510,25 +1422,117 @@ impl Render for PanelButtons {
                     .log_err()?;
                 let name = entry.panel.persistent_name();
                 let panel = entry.panel.clone();
+                let supports_flexible = panel.supports_flexible_size(cx);
+                let currently_flexible = panel.has_flexible_size(window, cx);
                 let dock_for_menu = dock_entity.clone();
                 let workspace_for_menu = workspace.clone();
 
-                let (action, tooltip, is_active_button) =
-                    dock.panel_button_action(i, icon_tooltip, window, cx);
+                let is_active_button = Some(i) == active_index && is_open;
+                let (action, tooltip) = if is_active_button {
+                    let action = dock.toggle_action();
 
-                let focus_handle = dock.focus_handle(cx);
+                    let tooltip: SharedString =
+                        format!("Close {} Dock", dock.position.label()).into();
+
+                    (action, tooltip)
+                } else {
+                    let action = entry.panel.toggle_action(window, cx);
+
+                    (action, icon_tooltip.into())
+                };
+
+                let focus_handle = dock.panel_button_focus_handle(window, cx);
                 let icon_label = entry.panel.icon_label(window, cx);
 
                 Some(
                     right_click_menu(name)
                         .menu(move |window, cx| {
-                            panel_button_context_menu(
-                                &panel,
-                                &dock_for_menu,
-                                &workspace_for_menu,
-                                window,
-                                cx,
-                            )
+                            const POSITIONS: [DockPosition; 3] = [
+                                DockPosition::Left,
+                                DockPosition::Right,
+                                DockPosition::Bottom,
+                            ];
+
+                            let panel_hide = panel.hide_button_setting(cx);
+                            ContextMenu::build(window, cx, |mut menu, _, cx| {
+                                let mut has_position_entries = false;
+                                for position in POSITIONS {
+                                    if panel.position_is_valid(position, cx) {
+                                        let is_current = position == dock_position;
+                                        let panel = panel.clone();
+                                        menu = menu.toggleable_entry(
+                                            format!("Dock {}", position.label()),
+                                            is_current,
+                                            IconPosition::Start,
+                                            None,
+                                            move |window, cx| {
+                                                if !is_current {
+                                                    panel.set_position(position, window, cx);
+                                                }
+                                            },
+                                        );
+                                        has_position_entries = true;
+                                    }
+                                }
+                                if supports_flexible {
+                                    if has_position_entries {
+                                        menu = menu.separator();
+                                    }
+                                    let panel_for_flex = panel.clone();
+                                    let dock_for_flex = dock_for_menu.clone();
+                                    let workspace_for_flex = workspace_for_menu.clone();
+                                    menu = menu.toggleable_entry(
+                                        "Flex Width",
+                                        currently_flexible,
+                                        IconPosition::Start,
+                                        None,
+                                        move |window, cx| {
+                                            if !currently_flexible {
+                                                if let Some(ws) = workspace_for_flex.upgrade() {
+                                                    ws.update(cx, |workspace, cx| {
+                                                        workspace.toggle_dock_panel_flexible_size(
+                                                            &dock_for_flex,
+                                                            panel_for_flex.as_ref(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            }
+                                        },
+                                    );
+                                    let panel_for_fixed = panel.clone();
+                                    let dock_for_fixed = dock_for_menu.clone();
+                                    let workspace_for_fixed = workspace_for_menu.clone();
+                                    menu = menu.toggleable_entry(
+                                        "Fixed Width",
+                                        !currently_flexible,
+                                        IconPosition::Start,
+                                        None,
+                                        move |window, cx| {
+                                            if currently_flexible {
+                                                if let Some(ws) = workspace_for_fixed.upgrade() {
+                                                    ws.update(cx, |workspace, cx| {
+                                                        workspace.toggle_dock_panel_flexible_size(
+                                                            &dock_for_fixed,
+                                                            panel_for_fixed.as_ref(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
+                                if let Some(hide) = panel_hide {
+                                    menu = crate::status_bar::add_hide_button_entry(
+                                        menu.separator(),
+                                        hide,
+                                    );
+                                }
+                                menu
+                            })
                         })
                         .anchor(menu_anchor)
                         .attach(menu_attach)
@@ -1539,11 +1543,12 @@ impl Render for PanelButtons {
                                 .icon_size(IconSize::Small)
                                 .toggle_state(is_active_button)
                                 .tab_index(0isize)
-                                .aria_label(i18n::translate(icon_tooltip))
+                                .aria_label(icon_tooltip)
                                 .on_click({
                                     let action = action.boxed_clone();
                                     move |_, window, cx| {
-                                        activate_panel_button(&focus_handle, &*action, window, cx)
+                                        window.focus(&focus_handle, cx);
+                                        window.dispatch_action(action.boxed_clone(), cx)
                                     }
                                 })
                                 .when(!is_active, |this| {
@@ -1585,98 +1590,6 @@ impl Render for PanelButtons {
     }
 }
 
-/// Focuses the dock and dispatches the button's action, so the panel receives focus
-/// when the dock opens.
-pub(crate) fn activate_panel_button(
-    dock_focus_handle: &FocusHandle,
-    action: &dyn Action,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    window.focus(dock_focus_handle, cx);
-    window.dispatch_action(action.boxed_clone(), cx);
-}
-
-/// The right-click menu shared by the status bar panel buttons and the activity bar:
-/// dock position, flexible/fixed width, and hiding the button.
-pub(crate) fn panel_button_context_menu(
-    panel: &Arc<dyn PanelHandle>,
-    dock: &Entity<Dock>,
-    workspace: &WeakEntity<Workspace>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Entity<ContextMenu> {
-    const POSITIONS: [DockPosition; 3] = [
-        DockPosition::Left,
-        DockPosition::Right,
-        DockPosition::Bottom,
-    ];
-
-    let dock_position = dock.read(cx).position;
-    let supports_flexible = panel.supports_flexible_size(cx);
-    let currently_flexible = panel.has_flexible_size(window, cx);
-    let panel_hide = panel.hide_button_setting(cx);
-    let panel = panel.clone();
-    let dock = dock.clone();
-    let workspace = workspace.clone();
-
-    ContextMenu::build(window, cx, |mut menu, _, cx| {
-        let mut has_position_entries = false;
-        for position in POSITIONS {
-            if panel.position_is_valid(position, cx) {
-                let is_current = position == dock_position;
-                let panel = panel.clone();
-                menu = menu.toggleable_entry(
-                    position.dock_here_label(),
-                    is_current,
-                    IconPosition::Start,
-                    None,
-                    move |window, cx| {
-                        if !is_current {
-                            panel.set_position(position, window, cx);
-                        }
-                    },
-                );
-                has_position_entries = true;
-            }
-        }
-        if supports_flexible {
-            if has_position_entries {
-                menu = menu.separator();
-            }
-            for (label, flexible) in [(n!("Flex Width"), true), (n!("Fixed Width"), false)] {
-                let panel = panel.clone();
-                let dock = dock.clone();
-                let workspace = workspace.clone();
-                menu = menu.toggleable_entry(
-                    i18n::translate(label),
-                    currently_flexible == flexible,
-                    IconPosition::Start,
-                    None,
-                    move |window, cx| {
-                        if currently_flexible != flexible
-                            && let Some(workspace) = workspace.upgrade()
-                        {
-                            workspace.update(cx, |workspace, cx| {
-                                workspace.toggle_dock_panel_flexible_size(
-                                    &dock,
-                                    panel.as_ref(),
-                                    window,
-                                    cx,
-                                );
-                            });
-                        }
-                    },
-                );
-            }
-        }
-        if let Some(hide) = panel_hide {
-            menu = crate::status_bar::add_hide_button_entry(menu.separator(), hide);
-        }
-        menu
-    })
-}
-
 impl StatusItemView for PanelButtons {
     fn set_active_pane_item(
         &mut self,
@@ -1703,12 +1616,14 @@ pub mod test {
         pub position: DockPosition,
         pub zoomed: bool,
         pub active: bool,
+        /// Keeps track of the values provided to [`Self::set_active`], to allow
+        /// inspecting whether the panel was activated or deactivated.
+        pub activation_history: Vec<bool>,
         pub focus_handle: FocusHandle,
         pub activation_focus_handle: Option<FocusHandle>,
         pub default_size: Pixels,
         pub flexible: bool,
         pub activation_priority: u32,
-        pub enabled: bool,
     }
     actions!(test_only, [ToggleTestPanel]);
 
@@ -1720,12 +1635,12 @@ pub mod test {
                 position,
                 zoomed: false,
                 active: false,
+                activation_history: Vec::new(),
                 focus_handle: cx.focus_handle(),
                 activation_focus_handle: None,
                 default_size: px(300.),
                 flexible: false,
                 activation_priority,
-                enabled: true,
             }
         }
 
@@ -1841,10 +1756,7 @@ pub mod test {
 
         fn set_active(&mut self, active: bool, _window: &mut Window, _cx: &mut Context<Self>) {
             self.active = active;
-        }
-
-        fn enabled(&self, _: &App) -> bool {
-            self.enabled
+            self.activation_history.push(active);
         }
 
         fn activation_priority(&self) -> u32 {

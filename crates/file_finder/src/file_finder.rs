@@ -6,24 +6,28 @@ mod multi_select_tests;
 use futures::future::join_all;
 pub use open_path_prompt::OpenPathDelegate;
 
-use collections::HashMap;
+use anyhow::Context as _;
+use channel::ChannelStore;
+use client::ChannelId;
+use collections::{HashMap, HashSet};
 use editor::Editor;
 use file_icons::FileIcons;
+use fuzzy::{StringMatch, StringMatchCandidate};
 use fuzzy_nucleo::{PathMatch, PathMatchCandidate};
 use gpui::{
     Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
     KeyContext, Modifiers, ModifiersChangedEvent, ParentElement, Render, Styled, Task, TaskExt,
     WeakEntity, Window, actions,
 };
-use i18n::{t, tc};
 use language::{BufferSnapshot, Point};
 use open_path_prompt::{OpenPathPrompt, file_finder_settings::FileFinderSettings};
 use picker::{Picker, PickerDelegate};
 use project::{
-    PathMatchCandidateSet, Project, ProjectPath, WorktreeId, worktree_store::WorktreeStore,
+    PathMatchCandidateSet, Project, ProjectPath, Worktree, WorktreeId, WorktreeSettings,
+    worktree_store::WorktreeStore,
 };
 
-use settings::{ModalWidthContent, Settings, SettingsStore};
+use settings::{ModalWidthContent, SeedQuerySetting, Settings, SettingsLocation, SettingsStore};
 use std::{
     borrow::Cow,
     cmp, mem,
@@ -43,10 +47,10 @@ use util::{
     rel_path::RelPath,
 };
 use workspace::{
-    MAX_RECENT_SELECTIONS, ModalView, OpenOptions, OpenVisible, SplitDirection, Workspace,
+    MAX_RECENT_SELECTIONS, ModalView, OpenChannelNotesById, SplitDirection, Workspace,
     item::PreviewTabsSettings, notifications::NotifyResultExt, pane,
 };
-use aaykra_actions::search::ToggleIncludeIgnored;
+use zed_actions::search::ToggleIncludeIgnored;
 
 actions!(
     file_finder,
@@ -82,10 +86,12 @@ impl FileFinder {
         workspace.register_action(
             |workspace, action: &workspace::ToggleFileFinder, window, cx| {
                 let Some(file_finder) = workspace.active_modal::<Self>(cx) else {
+                    let seed_query = Self::seed_query(workspace, window, cx);
                     Self::open(
                         workspace,
                         action.separate_history,
                         action.include_ignored,
+                        seed_query,
                         window,
                         cx,
                     )
@@ -107,11 +113,11 @@ impl FileFinder {
         workspace: &mut Workspace,
         separate_history: bool,
         include_ignored: Option<bool>,
+        seed_query: Option<String>,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Task<()> {
         let project = workspace.project().read(cx);
-        let fs = project.fs();
 
         let currently_opened_path = workspace.active_item(cx).and_then(|item| {
             let project_path = item.project_path(cx)?;
@@ -126,22 +132,9 @@ impl FileFinder {
             .recent_navigation_history(Some(MAX_RECENT_SELECTIONS), cx)
             .into_iter()
             .filter_map(|(project_path, abs_path)| {
-                if project.entry_for_path(&project_path, cx).is_some() {
-                    return Some(Task::ready(Some(FoundPath::new(project_path, abs_path?))));
-                }
-                let abs_path = abs_path?;
-                if project.is_local() {
-                    let fs = fs.clone();
-                    Some(cx.background_spawn(async move {
-                        if fs.is_file(&abs_path).await {
-                            Some(FoundPath::new(project_path, abs_path))
-                        } else {
-                            None
-                        }
-                    }))
-                } else {
-                    Some(Task::ready(Some(FoundPath::new(project_path, abs_path))))
-                }
+                let path = FoundPath::new(project_path, abs_path?);
+                let is_file = path.is_file(project, cx);
+                Some(cx.background_spawn(async move { is_file.await.then_some(path) }))
             })
             .collect::<Vec<_>>();
         cx.spawn_in(window, async move |workspace, cx| {
@@ -164,14 +157,53 @@ impl FileFinder {
                             cx,
                         );
 
-                        FileFinder::new(delegate, window, cx)
+                        FileFinder::new(delegate, seed_query, window, cx)
                     });
                 })
                 .ok();
         })
     }
 
-    fn new(delegate: FileFinderDelegate, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// The query to pre-fill the finder with from the user's latest selection,
+    /// when `prefill_query_from_selection` is enabled. The focused pane's item
+    /// (e.g. a terminal in a dock) is consulted before the active center pane's
+    /// item, so the selection next to the focus wins.
+    fn seed_query(
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Option<String> {
+        if !FileFinderSettings::get_global(cx).prefill_query_from_selection {
+            return None;
+        }
+
+        let focused_item = workspace.focused_pane(window, cx).read(cx).active_item();
+        let active_item = workspace
+            .active_item(cx)
+            .filter(|active| match &focused_item {
+                Some(focused) => focused.item_id() != active.item_id(),
+                None => true,
+            });
+
+        focused_item
+            .into_iter()
+            .chain(active_item)
+            .find_map(|item| {
+                let query = item.to_searchable_item_handle(cx)?.query_suggestion(
+                    Some(SeedQuerySetting::Selection),
+                    window,
+                    cx,
+                );
+                sanitize_file_query(&query)
+            })
+    }
+
+    fn new(
+        delegate: FileFinderDelegate,
+        seed_query: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let modal_max_width_setting = FileFinderSettings::get_global(cx).modal_max_width;
 
         let project = delegate.project.clone();
@@ -182,8 +214,13 @@ impl FileFinder {
                 .initial_width(Rems::from_pixels(modal_max_width, window))
         });
         let picker_focus_handle = picker.focus_handle(cx);
-        picker.update(cx, |picker, _| {
+        picker.update(cx, |picker, cx| {
             picker.delegate.focus_handle = picker_focus_handle.clone();
+            if let Some(seed_query) = seed_query {
+                picker.set_query(&seed_query, window, cx);
+                picker.select_query(window, cx);
+            }
+            picker.delegate.refresh_history(window, cx);
         });
         Self {
             picker,
@@ -289,21 +326,22 @@ impl FileFinder {
             if let Some(workspace) = delegate.workspace.upgrade()
                 && let Some(m) = delegate.matches.get(delegate.selected_index())
             {
-                let path = match m {
-                    Match::History { path, .. } => {
-                        let worktree_id = path.project.worktree_id;
-                        ProjectPath {
-                            worktree_id,
-                            path: Arc::clone(&path.project.path),
-                        }
-                    }
-                    Match::Search(m) => project_path_for_search_match(&delegate.project, &m.0, cx),
-                    Match::CreateNew(p) => p.clone(),
-                };
-                let open_task = workspace.update(cx, move |workspace, cx| {
-                    workspace.split_path_preview(path, false, Some(split_direction), window, cx)
-                });
-                open_task.detach_and_log_err(cx);
+                if matches!(m, Match::Channel { .. }) {
+                    return;
+                }
+                let resolve_path = m.resolve_project_path(&delegate.project, cx);
+                let workspace = workspace.downgrade();
+                cx.spawn_in(window, async move |_, cx| {
+                    let (_worktree, path) = resolve_path.await?;
+                    let Ok(open_task) = workspace.update_in(cx, |workspace, window, cx| {
+                        workspace.split_path_preview(path, false, Some(split_direction), window, cx)
+                    }) else {
+                        return anyhow::Ok(());
+                    };
+                    open_task.await?;
+                    Ok(())
+                })
+                .detach_and_log_err(cx);
             }
         })
     }
@@ -323,6 +361,15 @@ impl FileFinder {
         let small_width = picker::DEFAULT_MODAL_WIDTH.to_pixels(window.rem_size());
         width_setting.to_pixels(small_width, window.viewport_size().width)
     }
+}
+
+const MAX_SEED_QUERY_LENGTH: usize = 100;
+
+/// Flattens a selection into a single-line file query, capped to a sane length,
+/// since the selection seeds a file-name lookup.
+fn sanitize_file_query(selection: &str) -> Option<String> {
+    let query = selection.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!query.is_empty()).then(|| query.chars().take(MAX_SEED_QUERY_LENGTH).collect())
 }
 
 impl EventEmitter<DismissEvent> for FileFinder {}
@@ -355,6 +402,7 @@ pub struct FileFinderDelegate {
     file_finder: WeakEntity<FileFinder>,
     workspace: WeakEntity<Workspace>,
     project: Entity<Project>,
+    channel_store: Option<Entity<ChannelStore>>,
     search_count: usize,
     latest_search_id: usize,
     latest_search_did_cancel: bool,
@@ -367,6 +415,7 @@ pub struct FileFinderDelegate {
     cancel_flag: Arc<AtomicBool>,
     search_in_flight: Arc<AtomicBool>,
     history_items: Vec<FoundPath>,
+    history_refresh: Task<()>,
     separate_history: bool,
     first_update: bool,
     focus_handle: FocusHandle,
@@ -421,6 +470,12 @@ enum Match {
         panel_match: Option<ProjectPanelOrdMatch>,
     },
     Search(ProjectPanelOrdMatch),
+    Absolute(PathBuf),
+    Channel {
+        channel_id: ChannelId,
+        channel_name: SharedString,
+        string_match: StringMatch,
+    },
     CreateNew(ProjectPath),
 }
 
@@ -429,21 +484,18 @@ impl Match {
         match self {
             Match::History { path, .. } => Some(&path.project.path),
             Match::Search(panel_match) => Some(&panel_match.0.path),
-            Match::CreateNew(_) => None,
+            Match::Absolute(_) | Match::Channel { .. } | Match::CreateNew(_) => None,
         }
     }
 
     fn abs_path(&self, project: &Entity<Project>, cx: &App) -> Option<PathBuf> {
         match self {
             Match::History { path, .. } => Some(path.absolute.clone()),
-            Match::Search(ProjectPanelOrdMatch(path_match)) => Some(
-                project
-                    .read(cx)
-                    .worktree_for_id(WorktreeId::from_usize(path_match.worktree_id), cx)?
-                    .read(cx)
-                    .absolutize(&path_match.path),
-            ),
-            Match::CreateNew(_) => None,
+            Match::Absolute(path) => Some(path.clone()),
+            Match::Search(ProjectPanelOrdMatch(path_match)) => project
+                .read(cx)
+                .absolute_path(&project_path_for_search_match(project, path_match, cx), cx),
+            Match::Channel { .. } | Match::CreateNew(_) => None,
         }
     }
 
@@ -451,8 +503,45 @@ impl Match {
         match self {
             Match::History { panel_match, .. } => panel_match.as_ref(),
             Match::Search(panel_match) => Some(panel_match),
-            Match::CreateNew(_) => None,
+            Match::Absolute(_) | Match::Channel { .. } | Match::CreateNew(_) => None,
         }
+    }
+
+    fn resolve_project_path(
+        &self,
+        project: &Entity<Project>,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<(Entity<Worktree>, ProjectPath)>> {
+        let path = match self {
+            Match::History { path, .. } => {
+                if project
+                    .read(cx)
+                    .worktree_for_id(path.project.worktree_id, cx)
+                    .is_none()
+                {
+                    return Workspace::project_path_for_path(
+                        project.clone(),
+                        &path.absolute,
+                        false,
+                        cx,
+                    );
+                }
+                path.project.clone()
+            }
+            Match::Search(path_match) => project_path_for_search_match(project, &path_match.0, cx),
+            Match::CreateNew(path) => path.clone(),
+            Match::Absolute(path) => {
+                return Workspace::project_path_for_path(project.clone(), path, false, cx);
+            }
+            Match::Channel { .. } => return Task::ready(Err(anyhow::anyhow!("not a file"))),
+        };
+        Task::ready(
+            project
+                .read(cx)
+                .worktree_for_id(path.worktree_id, cx)
+                .map(|worktree| (worktree, path))
+                .context("worktree no longer exists"),
+        )
     }
 }
 
@@ -463,8 +552,8 @@ struct SelectedMatch(pub Match);
 impl SelectedMatch {
     fn new(m: Match) -> Option<Self> {
         match m {
-            Match::History { .. } | Match::Search(_) => Some(Self(m)),
-            Match::CreateNew(_) => None,
+            Match::History { .. } | Match::Search(_) | Match::Absolute(_) => Some(Self(m)),
+            Match::Channel { .. } | Match::CreateNew(_) => None,
         }
     }
 }
@@ -480,6 +569,7 @@ impl Eq for SelectedMatch {}
 impl PartialEq<Match> for SelectedMatch {
     fn eq(&self, other: &Match) -> bool {
         match (&self.0, other) {
+            (Match::Absolute(left), Match::Absolute(right)) => left == right,
             (Match::History { path: a, .. }, Match::History { path: b, .. }) => {
                 a.project == b.project
             }
@@ -612,6 +702,13 @@ impl Matches {
         a: &Match,
         b: &Match,
     ) -> cmp::Ordering {
+        match (a, b) {
+            (Match::Absolute(left), Match::Absolute(right)) => return left.cmp(right),
+            (Match::Absolute(_), _) => return cmp::Ordering::Greater,
+            (_, Match::Absolute(_)) => return cmp::Ordering::Less,
+            _ => {}
+        }
+
         // Handle CreateNew variant - always put it at the end
         match (a, b) {
             (Match::CreateNew(_), _) => return cmp::Ordering::Less,
@@ -647,6 +744,7 @@ impl Matches {
 
         let a_score = Self::match_score(a);
         let b_score = Self::match_score(b);
+        // When at least one side is a channel, compare by raw score.
         a_score
             .partial_cmp(&b_score)
             .unwrap_or(cmp::Ordering::Equal)
@@ -656,6 +754,8 @@ impl Matches {
         match m {
             Match::History { panel_match, .. } => panel_match.as_ref().map_or(0.0, |pm| pm.0.score),
             Match::Search(pm) => pm.0.score,
+            Match::Absolute(_) => 1.0,
+            Match::Channel { string_match, .. } => string_match.score,
             Match::CreateNew(_) => 0.0,
         }
     }
@@ -701,7 +801,6 @@ fn matching_history_items<'a>(
         );
     let mut matching_history_paths = HashMap::default();
     for (worktree, candidates) in history_items_by_worktrees {
-        let max_results = candidates.len() + 1;
         let worktree_root_name = worktree_name_by_id
             .as_ref()
             .and_then(|w| w.get(&worktree).cloned());
@@ -712,8 +811,7 @@ fn matching_history_items<'a>(
                 worktree.to_usize(),
                 worktree_root_name,
                 query.path_query(),
-                fuzzy_nucleo::Case::Ignore,
-                max_results,
+                Default::default(),
                 path_style,
             )
             .into_iter()
@@ -826,6 +924,27 @@ struct FoundPath {
 impl FoundPath {
     fn new(project: ProjectPath, absolute: PathBuf) -> Self {
         Self { project, absolute }
+    }
+
+    fn is_file(&self, project: &Project, cx: &App) -> Task<bool> {
+        if let Some(entry) = project.entry_for_path(&self.project, cx) {
+            return Task::ready(entry.is_file());
+        }
+        if project.is_local() {
+            let fs = project.fs().clone();
+            let path = self.absolute.clone();
+            cx.background_spawn(async move { fs.is_file(&path).await })
+        } else if project.is_via_remote_server() {
+            let Some(path) = self.absolute.to_str() else {
+                return Task::ready(false);
+            };
+            let resolve_path = project.resolve_abs_path(path, cx);
+            cx.background_spawn(
+                async move { resolve_path.await.is_some_and(|path| path.is_file()) },
+            )
+        } else {
+            Task::ready(true)
+        }
     }
 }
 
@@ -953,10 +1072,16 @@ impl FileFinderDelegate {
         cx: &mut Context<FileFinder>,
     ) -> Self {
         Self::subscribe_to_updates(&project, window, cx);
+        let channel_store = if FileFinderSettings::get_global(cx).include_channels {
+            ChannelStore::try_global(cx)
+        } else {
+            None
+        };
         Self {
             file_finder,
             workspace,
             project,
+            channel_store,
             search_count: 0,
             latest_search_id: 0,
             latest_search_did_cancel: false,
@@ -969,6 +1094,7 @@ impl FileFinderDelegate {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             search_in_flight: Arc::new(AtomicBool::new(false)),
             history_items,
+            history_refresh: Task::ready(()),
             separate_history,
             first_update: true,
             focus_handle: cx.focus_handle(),
@@ -987,6 +1113,7 @@ impl FileFinderDelegate {
             match event {
                 project::Event::WorktreeUpdatedEntries(_, _) => {
                     file_finder.picker.update(cx, |picker, cx| {
+                        picker.delegate.refresh_history(window, cx);
                         picker.delegate.debounce_next_refresh = true;
                         picker.refresh(window, cx);
                     })
@@ -1002,13 +1129,126 @@ impl FileFinderDelegate {
         .detach();
     }
 
-    fn prepend_selected_matches(&mut self) {
+    fn refresh_history(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let project = self.project.read(cx);
+        let paths = self
+            .history_items
+            .iter()
+            .chain(self.currently_opened_path.iter())
+            .cloned()
+            .chain(
+                self.selected_matches
+                    .iter()
+                    .filter_map(|entry| match &entry.0 {
+                        Match::History { path, .. } => Some(path.clone()),
+                        Match::Search(path_match) => {
+                            let path =
+                                project_path_for_search_match(&self.project, &path_match.0, cx);
+                            let absolute = project.absolute_path(&path, cx)?;
+                            Some(FoundPath::new(path, absolute))
+                        }
+                        Match::Absolute(path) => {
+                            let project_path = project.project_path_for_absolute_path(path, cx)?;
+                            Some(FoundPath::new(project_path, path.clone()))
+                        }
+                        Match::Channel { .. } | Match::CreateNew(_) => None,
+                    }),
+            )
+            .filter(|path| {
+                project
+                    .entry_for_path(&path.project, cx)
+                    .is_none_or(|entry| !entry.is_file())
+            })
+            .map(|path| (path.project.clone(), path))
+            .collect::<HashMap<_, _>>();
+        if paths.is_empty() {
+            self.history_refresh = Task::ready(());
+            return;
+        }
+        let checks = paths
+            .into_values()
+            .map(|path| {
+                let is_file = path.is_file(project, cx);
+                async move { (!is_file.await).then_some(path.project) }
+            })
+            .collect::<Vec<_>>();
+        self.history_refresh = cx.spawn_in(window, async move |picker, cx| {
+            let removed_paths = join_all(checks)
+                .await
+                .into_iter()
+                .flatten()
+                .collect::<HashSet<_>>();
+            if removed_paths.is_empty() {
+                return;
+            }
+            picker
+                .update_in(cx, |picker, window, cx| {
+                    picker.delegate.remove_invalid_paths(&removed_paths, cx);
+                    picker.delegate.debounce_next_refresh = true;
+                    picker.refresh(window, cx);
+                })
+                .ok();
+        });
+    }
+
+    fn remove_invalid_paths(&mut self, removed_paths: &HashSet<ProjectPath>, cx: &App) {
+        let retain_path = |path: &ProjectPath| !removed_paths.contains(path);
+        self.history_items.retain(|path| retain_path(&path.project));
+        if self
+            .currently_opened_path
+            .as_ref()
+            .is_some_and(|path| !retain_path(&path.project))
+        {
+            self.currently_opened_path = None;
+        }
+
+        let project = &self.project;
+        let retain_match = |entry: &Match| match entry {
+            Match::History { path, .. } => retain_path(&path.project),
+            Match::Search(path_match) => {
+                retain_path(&project_path_for_search_match(project, &path_match.0, cx))
+            }
+            Match::Absolute(path) => project
+                .read(cx)
+                .project_path_for_absolute_path(path, cx)
+                .is_none_or(|path| retain_path(&path)),
+            Match::Channel { .. } | Match::CreateNew(_) => true,
+        };
+        self.selected_matches.retain(|entry| retain_match(&entry.0));
+
+        let mut index = 0;
+        let mut selected_index = self.selected_index;
+        self.matches.matches.retain(|entry| {
+            let retain = retain_match(entry);
+            if !retain && index < self.selected_index {
+                selected_index -= 1;
+            }
+            index += 1;
+            retain
+        });
+        self.selected_index = selected_index.min(self.matches.len().saturating_sub(1));
+    }
+
+    fn prepend_selected_matches(&mut self, cx: &App) {
         if self.selected_matches.is_empty() {
             return;
         }
-        self.matches
-            .matches
-            .retain(|m| !self.selected_matches.iter().any(|selected| selected == m));
+        self.matches.matches.retain(|entry| {
+            !self.selected_matches.iter().any(|selected| {
+                selected == entry
+                    || match (&selected.0, entry) {
+                        (Match::Absolute(path), other) | (other, Match::Absolute(path)) => {
+                            other.abs_path(&self.project, cx).as_ref() == Some(path)
+                        }
+                        (Match::History { path, .. }, Match::Search(search))
+                        | (Match::Search(search), Match::History { path, .. }) => {
+                            path.project
+                                == project_path_for_search_match(&self.project, &search.0, cx)
+                        }
+                        _ => false,
+                    }
+            })
+        });
         let mut new: Vec<Match> = self
             .selected_matches
             .iter()
@@ -1034,6 +1274,64 @@ impl FileFinderDelegate {
             .visible_worktrees_and_single_files(cx)
             .collect::<Vec<_>>();
         let include_root_name = !should_hide_root_in_entry_path(&worktree_store, cx);
+        let path_style = self.project.read(cx).path_style(cx);
+        let mut exact_matches = Vec::new();
+        if !query.path_query().ends_with(path_style.separators_ch())
+            && let Ok(query_path) = RelPath::new(Path::new(query.path_query()), path_style)
+        {
+            for worktree in &worktrees {
+                let worktree = worktree.read(cx);
+                if worktree.is_single_file() {
+                    continue;
+                }
+                let prefixed_path = include_root_name
+                    .then(|| query_path.strip_prefix(worktree.root_name()).ok())
+                    .flatten();
+                for path in std::iter::once(query_path.as_ref()).chain(prefixed_path) {
+                    let project_path = ProjectPath {
+                        worktree_id: worktree.id(),
+                        path: Arc::from(path),
+                    };
+                    if worktree.entry_for_path(path).is_some()
+                        || !WorktreeSettings::get(Some(SettingsLocation::from(&project_path)), cx)
+                            .is_path_excluded(path)
+                    {
+                        continue;
+                    }
+                    let absolute_path = worktree.absolutize(path);
+                    let Some(absolute_path) = absolute_path.to_str() else {
+                        continue;
+                    };
+                    let resolve_path = self.project.read(cx).resolve_abs_path(absolute_path, cx);
+                    let path_prefix = if include_root_name {
+                        Arc::from(worktree.root_name())
+                    } else {
+                        RelPath::empty_arc()
+                    };
+                    let full_path = path_prefix.join(path);
+                    let matched_start =
+                        full_path.as_unix_str().len() - query_path.as_unix_str().len();
+                    let path_match = PathMatch {
+                        score: f64::INFINITY,
+                        positions: full_path.as_unix_str()[matched_start..]
+                            .char_indices()
+                            .map(|(offset, _)| matched_start + offset)
+                            .collect(),
+                        worktree_id: project_path.worktree_id.to_usize(),
+                        path: project_path.path,
+                        path_prefix,
+                        is_dir: false,
+                        distance_to_relative_ancestor: usize::MAX,
+                    };
+                    exact_matches.push(async move {
+                        resolve_path
+                            .await
+                            .filter(|path| path.is_file())
+                            .map(|_| ProjectPanelOrdMatch(path_match))
+                    });
+                }
+            }
+        }
         let candidate_sets = worktrees
             .into_iter()
             .map(|worktree| {
@@ -1058,14 +1356,22 @@ impl FileFinderDelegate {
                 candidate_sets.as_slice(),
                 query.path_query(),
                 &relative_to,
-                fuzzy_nucleo::Case::Ignore,
-                100,
-                &cancel_flag,
+                fuzzy_nucleo::PathMatchOptions {
+                    max_results: fuzzy_nucleo::MaxResults::limit::<100>(),
+                    cancel_flag: Some(&cancel_flag),
+                    ..Default::default()
+                },
                 cx.background_executor().clone(),
             )
             .await
             .into_iter()
             .map(ProjectPanelOrdMatch);
+            let exact_matches = join_all(exact_matches)
+                .await
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>();
+            let matches = exact_matches.into_iter().chain(matches);
             let did_cancel = cancel_flag.load(atomic::Ordering::Acquire);
             picker
                 .update(cx, |picker, cx| {
@@ -1073,7 +1379,7 @@ impl FileFinderDelegate {
                         .delegate
                         .set_search_matches(search_id, did_cancel, query, matches, cx)
                 })
-                .log_err();
+                .ok();
         })
     }
 
@@ -1121,8 +1427,71 @@ impl FileFinderDelegate {
                 path_style,
             );
 
+            // Add channel matches
+            if let Some(channel_store) = &self.channel_store {
+                let channel_store = channel_store.read(cx);
+                let channels: Vec<_> = channel_store.channels().cloned().collect();
+                if !channels.is_empty() {
+                    let candidates = channels
+                        .iter()
+                        .enumerate()
+                        .map(|(id, channel)| StringMatchCandidate::new(id, &channel.name));
+                    let channel_query = query.path_query();
+                    let query_lower = channel_query.to_lowercase();
+                    let mut channel_matches = Vec::new();
+                    for candidate in candidates {
+                        let channel_name = candidate.string;
+                        let name_lower = channel_name.to_lowercase();
+
+                        let mut positions = Vec::new();
+                        let mut query_idx = 0;
+                        for (name_idx, name_char) in name_lower.char_indices() {
+                            if query_idx < query_lower.len() {
+                                let query_char =
+                                    query_lower[query_idx..].chars().next().unwrap_or_default();
+                                if name_char == query_char {
+                                    positions.push(name_idx);
+                                    query_idx += query_char.len_utf8();
+                                }
+                            }
+                        }
+
+                        if query_idx == query_lower.len() {
+                            let channel = &channels[candidate.id];
+                            let score = if name_lower == query_lower {
+                                1.0
+                            } else if name_lower.starts_with(&query_lower) {
+                                0.8
+                            } else {
+                                0.5 * (query_lower.len() as f64 / name_lower.len() as f64)
+                            };
+                            channel_matches.push(Match::Channel {
+                                channel_id: channel.id,
+                                channel_name: channel.name.clone(),
+                                string_match: StringMatch {
+                                    candidate_id: candidate.id,
+                                    score,
+                                    positions,
+                                    string: channel_name,
+                                },
+                            });
+                        }
+                    }
+                    for channel_match in channel_matches {
+                        match self
+                            .matches
+                            .position(&channel_match, self.currently_opened_path.as_ref())
+                        {
+                            Ok(_duplicate) => {}
+                            Err(ix) => self.matches.matches.insert(ix, channel_match),
+                        }
+                    }
+                }
+            }
+
             let query_path = query.path_query();
             if let Ok(mut query_path) = RelPath::new(Path::new(query_path), path_style) {
+                let original_query_path = query_path.clone();
                 let available_worktree = self
                     .project
                     .read(cx)
@@ -1156,8 +1525,15 @@ impl FileFinderDelegate {
                 if let Some(worktree) = expect_worktree {
                     let worktree = worktree.read(cx);
                     if worktree.entry_for_path(&query_path).is_none()
-                        && !query.path_query().ends_with('/')
-                        && !(path_style.is_windows() && query.path_query().ends_with('\\'))
+                        && !self.matches.matches.iter().any(|entry| {
+                            entry.panel_match().is_some_and(|path_match| {
+                                (path_match.0.worktree_id == worktree.id().to_usize()
+                                    && *path_match.0.path == *query_path)
+                                    || path_match.0.path_prefix.join(&path_match.0.path)
+                                        == *original_query_path
+                            })
+                        })
+                        && !query.path_query().ends_with(path_style.separators_ch())
                     {
                         self.matches.matches.push(Match::CreateNew(ProjectPath {
                             worktree_id: worktree.id(),
@@ -1167,7 +1543,7 @@ impl FileFinderDelegate {
                 }
             }
 
-            self.prepend_selected_matches();
+            self.prepend_selected_matches(cx);
 
             self.selected_index = if !self.selected_matches.is_empty() {
                 0
@@ -1247,12 +1623,28 @@ impl FileFinderDelegate {
                     }
                 }
                 Match::Search(path_match) => self.labels_for_path_match(&path_match.0, path_style),
+                Match::Absolute(path) => (
+                    path_style
+                        .file_name(path)
+                        .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
+                    Vec::new(),
+                    path_style.parent(path).map_or_else(String::new, |parent| {
+                        parent.to_string_lossy().into_owned() + path_style.primary_separator()
+                    }),
+                    Vec::new(),
+                ),
+                Match::Channel {
+                    channel_name,
+                    string_match,
+                    ..
+                } => (
+                    channel_name.to_string(),
+                    string_match.positions.clone(),
+                    "Channel Notes".to_string(),
+                    vec![],
+                ),
                 Match::CreateNew(project_path) => (
-                    t!(
-                        "Create File: {path}",
-                        path = project_path.path.display(path_style)
-                    )
-                    .to_string(),
+                    format!("Create File: {}", project_path.path.display(path_style)),
                     vec![],
                     String::from(""),
                     vec![],
@@ -1375,63 +1767,103 @@ impl FileFinderDelegate {
         )
     }
 
-    /// Attempts to resolve an absolute file path and update the search matches if found.
-    ///
-    /// If the query path resolves to an absolute file that exists in the project,
-    /// this method will find the corresponding worktree and relative path, create a
-    /// match for it, and update the picker's search results.
-    ///
-    /// Returns `true` if the absolute path exists, otherwise returns `false`.
+    fn should_strip_diff_prefix(&self, prefix: &str, cx: &App) -> Task<bool> {
+        let Ok(prefix) = RelPath::from_unix_str(prefix) else {
+            return Task::ready(false);
+        };
+        let project = self.project.read(cx);
+        let mut absolute_paths = Vec::new();
+        for worktree in project.worktrees(cx) {
+            let worktree = worktree.read(cx);
+            if let Some(entry) = worktree.entry_for_path(prefix) {
+                if entry.is_dir() {
+                    return Task::ready(false);
+                }
+                continue;
+            }
+            let location = SettingsLocation {
+                worktree_id: worktree.id(),
+                path: prefix,
+            };
+            if WorktreeSettings::get(Some(location), cx).is_path_excluded(prefix) {
+                absolute_paths.push(worktree.absolutize(prefix));
+            }
+        }
+        let checks = absolute_paths
+            .iter()
+            .filter_map(|path| path.to_str())
+            .map(|path| project.resolve_abs_path(path, cx))
+            .collect::<Vec<_>>();
+        if checks.is_empty() {
+            return Task::ready(true);
+        }
+        cx.background_spawn(async move {
+            !join_all(checks)
+                .await
+                .into_iter()
+                .flatten()
+                .any(|path| path.is_dir())
+        })
+    }
+
     fn lookup_absolute_path(
-        &self,
+        &mut self,
         query: FileSearchQuery,
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Task<bool> {
+        let project = self.project.clone();
+        let search_id = post_inc(&mut self.search_count);
+        let resolve_path = project.update(cx, |project, cx| {
+            project.resolve_abs_file_path(query.path_query(), cx)
+        });
         cx.spawn_in(window, async move |picker, cx| {
-            let Some(project) = picker
-                .read_with(cx, |picker, _| picker.delegate.project.clone())
-                .log_err()
+            let Some(absolute_path) = resolve_path.await.and_then(|path| path.into_abs_path())
             else {
                 return false;
             };
-
-            let query_path = Path::new(query.path_query());
-            let mut path_matches = Vec::new();
-
-            let abs_file_exists = project
-                .update(cx, |this, cx| {
-                    this.resolve_abs_file_path(query.path_query(), cx)
-                })
-                .await
-                .is_some();
-
-            if abs_file_exists {
-                project.update(cx, |project, cx| {
-                    if let Some((worktree, relative_path)) = project.find_worktree(query_path, cx) {
-                        path_matches.push(ProjectPanelOrdMatch(PathMatch {
-                            score: 1.0,
-                            positions: Vec::new(),
-                            worktree_id: worktree.read(cx).id().to_usize(),
-                            path: relative_path,
-                            path_prefix: RelPath::empty_arc(),
-                            is_dir: false, // File finder doesn't support directories
-                            distance_to_relative_ancestor: usize::MAX,
-                        }));
-                    }
-                });
-            }
-
+            let absolute_path = PathBuf::from(absolute_path);
             picker
-                .update_in(cx, |picker, _, cx| {
-                    let picker_delegate = &mut picker.delegate;
-                    let search_id = util::post_inc(&mut picker_delegate.search_count);
-                    picker_delegate.set_search_matches(search_id, false, query, path_matches, cx);
-
-                    anyhow::Ok(())
+                .update(cx, |picker, cx| {
+                    let delegate = &mut picker.delegate;
+                    if search_id < delegate.latest_search_id {
+                        return;
+                    }
+                    let path_match = project
+                        .read(cx)
+                        .find_worktree(&absolute_path, cx)
+                        .filter(|(worktree, _)| worktree.read(cx).is_visible())
+                        .map(|(worktree, relative_path)| {
+                            ProjectPanelOrdMatch(PathMatch {
+                                score: 1.0,
+                                positions: Vec::new(),
+                                worktree_id: worktree.read(cx).id().to_usize(),
+                                path: if worktree.read(cx).is_single_file() {
+                                    Arc::from(worktree.read(cx).root_name())
+                                } else {
+                                    relative_path
+                                },
+                                path_prefix: RelPath::empty_arc(),
+                                is_dir: false,
+                                distance_to_relative_ancestor: usize::MAX,
+                            })
+                        });
+                    let outside_project = path_match.is_none();
+                    delegate.set_search_matches(search_id, false, query, path_match, cx);
+                    if outside_project {
+                        delegate.matches.matches.retain(|entry| {
+                            entry.abs_path(&project, cx).as_ref() != Some(&absolute_path)
+                        });
+                        delegate
+                            .matches
+                            .matches
+                            .insert(0, Match::Absolute(absolute_path));
+                        delegate.prepend_selected_matches(cx);
+                        delegate.selected_index = 0;
+                    }
                 })
-                .log_err();
-            abs_file_exists
+                .ok();
+            true
         })
     }
 
@@ -1459,8 +1891,8 @@ impl FileFinderDelegate {
         0
     }
 
-    fn key_context(&self, _window: &Window, _cx: &App) -> KeyContext {
-        let mut key_context = KeyContext::new_with_defaults();
+    fn key_context(&self, _window: &Window, cx: &App) -> KeyContext {
+        let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add("FileFinder");
         key_context
     }
@@ -1499,15 +1931,24 @@ impl FileFinderDelegate {
             return;
         };
 
+        // Channel matches always dismiss the finder.
+        if let Match::Channel { channel_id, .. } = &m {
+            let channel_id = channel_id.0;
+            let finder = self.file_finder.clone();
+            window.dispatch_action(OpenChannelNotesById { channel_id }.boxed_clone(), cx);
+            finder.update(cx, |_, cx| cx.emit(DismissEvent)).log_err();
+            return;
+        }
+
         // Focus the new item only when dismissing — this avoids stealing focus from the modal.
         // Always activate (make the tab current) so every opened file is visually reflected.
         let focus_item = dismiss_after_open;
 
         let open_task = workspace.update(cx, |workspace, cx| {
-            let split_or_open = |workspace: &mut Workspace,
-                                 project_path,
-                                 window: &mut Window,
-                                 cx: &mut Context<Workspace>| {
+            let split_or_open = move |workspace: &mut Workspace,
+                                      project_path,
+                                      window: &mut Window,
+                                      cx: &mut Context<Workspace>| {
                 if secondary {
                     workspace.split_path_preview(project_path, allow_preview, None, window, cx)
                 } else {
@@ -1539,42 +1980,23 @@ impl FileFinderDelegate {
                         )
                     }
                 }
-                Match::History { path, .. } => {
-                    let worktree_id = path.project.worktree_id;
-                    if workspace
-                        .project()
-                        .read(cx)
-                        .worktree_for_id(worktree_id, cx)
-                        .is_some()
-                    {
-                        split_or_open(
-                            workspace,
-                            ProjectPath {
-                                worktree_id,
-                                path: Arc::clone(&path.project.path),
-                            },
-                            window,
-                            cx,
-                        )
-                    } else if secondary {
-                        workspace.split_abs_path(path.absolute.clone(), false, window, cx)
-                    } else {
-                        workspace.open_abs_path(
-                            path.absolute.clone(),
-                            OpenOptions {
-                                visible: Some(OpenVisible::None),
-                                ..Default::default()
-                            },
-                            window,
-                            cx,
-                        )
-                    }
-                }
                 Match::Search(path_match) => {
                     let project_path =
                         project_path_for_search_match(workspace.project(), &path_match.0, cx);
                     split_or_open(workspace, project_path, window, cx)
                 }
+                Match::History { .. } | Match::Absolute(_) => {
+                    let resolve_path = m.resolve_project_path(workspace.project(), cx);
+                    cx.spawn_in(window, async move |workspace, cx| {
+                        let (_worktree, path) = resolve_path.await?;
+                        workspace
+                            .update_in(cx, |workspace, window, cx| {
+                                split_or_open(workspace, path, window, cx)
+                            })?
+                            .await
+                    })
+                }
+                Match::Channel { .. } => unreachable!("handled above"),
             }
         });
 
@@ -1634,37 +2056,39 @@ impl FileFinderDelegate {
             return;
         };
         let selected = std::mem::take(&mut self.selected_matches);
-        let paths: Vec<ProjectPath> = selected
-            .iter()
-            .filter_map(|selected| match &selected.0 {
-                Match::History { path, .. } => Some(ProjectPath {
-                    worktree_id: path.project.worktree_id,
-                    path: Arc::clone(&path.project.path),
-                }),
-                Match::Search(m) => Some(project_path_for_search_match(&self.project, &m.0, cx)),
-                Match::CreateNew(_) => None,
-            })
-            .collect();
-        if paths.is_empty() {
+        if selected.is_empty() {
             return;
         }
+        let paths = selected
+            .iter()
+            .map(|selected| selected.0.resolve_project_path(&self.project, cx))
+            .collect::<Vec<_>>();
         workspace.update(cx, |workspace, cx| {
             let new_pane =
                 workspace.split_pane(workspace.active_pane().clone(), split_direction, window, cx);
             let count = paths.len();
-            for (i, path) in paths.into_iter().enumerate() {
-                let focus_item = i + 1 == count;
-                workspace
-                    .open_path_preview(
-                        path,
-                        Some(new_pane.downgrade()),
-                        focus_item,
-                        false,
-                        true,
-                        window,
-                        cx,
-                    )
-                    .detach_and_log_err(cx);
+            for (index, path) in paths.into_iter().enumerate() {
+                let new_pane = new_pane.downgrade();
+                let is_last = index + 1 == count;
+                cx.spawn_in(window, async move |workspace, cx| {
+                    let (_worktree, path) = path.await?;
+                    let Ok(open_task) = workspace.update_in(cx, |workspace, window, cx| {
+                        workspace.open_path_preview(
+                            path,
+                            Some(new_pane),
+                            is_last,
+                            false,
+                            is_last,
+                            window,
+                            cx,
+                        )
+                    }) else {
+                        return anyhow::Ok(());
+                    };
+                    open_task.await?;
+                    Ok(())
+                })
+                .detach_and_log_err(cx);
             }
         });
         // Deferred because this runs from a `FileFinder` action handler, so
@@ -1693,7 +2117,7 @@ impl PickerDelegate for FileFinderDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        t!("Search project files...").as_ref().into()
+        "Search project files...".into()
     }
 
     fn searchbar_trailer(
@@ -1706,21 +2130,16 @@ impl PickerDelegate for FileFinderDelegate {
         // Clicking includes ignored files unless they're already included, in
         // which case it excludes them again (see `handle_toggle_ignored`).
         let tooltip_label = if including_ignored {
-            t!("Exclude Ignored Files")
+            "Exclude Ignored Files"
         } else {
-            t!("Include Ignored Files")
+            "Include Ignored Files"
         };
 
         let filter_button = IconButton::new("filter-ignored", IconName::FileIgnored)
             .icon_size(IconSize::Small)
             .toggle_state(including_ignored)
             .tooltip(move |_window, cx| {
-                Tooltip::for_action_in(
-                    tooltip_label.clone(),
-                    &ToggleIncludeIgnored,
-                    &focus_handle,
-                    cx,
-                )
+                Tooltip::for_action_in(tooltip_label, &ToggleIncludeIgnored, &focus_handle, cx)
             })
             .on_click(|_, window, cx| {
                 window.dispatch_action(ToggleIncludeIgnored.boxed_clone(), cx)
@@ -1784,27 +2203,10 @@ impl PickerDelegate for FileFinderDelegate {
         let debounce_refresh = mem::take(&mut self.debounce_next_refresh);
         let raw_query = raw_query.trim();
 
-        let raw_query = match &raw_query.get(0..2) {
-            Some(".\\" | "./") => &raw_query[2..],
-            Some(prefix @ ("a\\" | "a/" | "b\\" | "b/")) => {
-                if self
-                    .workspace
-                    .upgrade()
-                    .into_iter()
-                    .flat_map(|workspace| workspace.read(cx).worktrees(cx))
-                    .all(|worktree| {
-                        worktree
-                            .read(cx)
-                            .entry_for_path(RelPath::from_unix_str(prefix.split_at(1).0).unwrap())
-                            .is_none_or(|entry| !entry.is_dir())
-                    })
-                {
-                    &raw_query[2..]
-                } else {
-                    raw_query
-                }
-            }
-            _ => raw_query,
+        let (raw_query, diff_prefix) = match raw_query.split_once(['/', '\\']) {
+            Some((".", remainder)) => (remainder, None),
+            Some((prefix @ ("a" | "b"), _)) => (raw_query, Some(prefix.to_owned())),
+            _ => (raw_query, None),
         };
 
         if raw_query.is_empty() {
@@ -1842,19 +2244,17 @@ impl PickerDelegate for FileFinderDelegate {
                 self.first_update = false;
                 self.selected_index = 0;
             }
-            self.prepend_selected_matches();
+            self.prepend_selected_matches(cx);
             cx.notify();
             self.search_in_flight
                 .store(false, atomic::Ordering::Release);
             Task::ready(())
         } else {
-            let query = parse_file_search_query(raw_query);
-            let path = query.path_position.path.clone();
-
+            let raw_query = raw_query.to_owned();
             let search_in_flight = self.search_in_flight.clone();
             let was_in_flight = search_in_flight.swap(true, atomic::Ordering::Relaxed);
 
-            cx.spawn_in(window, async move |this, cx| {
+            cx.spawn_in(window, async move |picker, cx| {
                 if debounce_refresh {
                     cx.background_executor()
                         .timer(WORKTREE_UPDATE_REFRESH_DEBOUNCE)
@@ -1863,11 +2263,37 @@ impl PickerDelegate for FileFinderDelegate {
                     cx.background_executor().timer(SEARCH_DEBOUNCE).await;
                 }
                 let _ = maybe!(async move {
-                    let is_absolute_path = path.is_absolute();
+                    let strip_diff_prefix = if let Some(prefix) = diff_prefix {
+                        picker
+                            .read_with(cx, |picker, cx| {
+                                picker.delegate.should_strip_diff_prefix(&prefix, cx)
+                            })?
+                            .await
+                    } else {
+                        false
+                    };
+                    let raw_query = if strip_diff_prefix {
+                        raw_query
+                            .split_once(['/', '\\'])
+                            .map_or(raw_query.as_str(), |(_, remainder)| remainder)
+                    } else {
+                        &raw_query
+                    };
+                    if raw_query.is_empty() {
+                        picker
+                            .update_in(cx, |picker, window, cx| {
+                                picker.delegate.update_matches(String::new(), window, cx)
+                            })?
+                            .await;
+                        return anyhow::Ok(());
+                    }
+                    let query = parse_file_search_query(raw_query);
+                    let is_absolute_path = query.path_position.path.is_absolute();
                     let did_resolve_abs_path = is_absolute_path
-                        && this
-                            .update_in(cx, |this, window, cx| {
-                                this.delegate
+                        && picker
+                            .update_in(cx, |picker, window, cx| {
+                                picker
+                                    .delegate
                                     .lookup_absolute_path(query.clone(), window, cx)
                             })?
                             .await;
@@ -1875,10 +2301,11 @@ impl PickerDelegate for FileFinderDelegate {
                     // Only check for relative paths if no absolute paths were
                     // found.
                     if !did_resolve_abs_path {
-                        this.update_in(cx, |this, window, cx| {
-                            this.delegate.spawn_search(query, window, cx)
-                        })?
-                        .await;
+                        picker
+                            .update_in(cx, |picker, window, cx| {
+                                picker.delegate.spawn_search(query, window, cx)
+                            })?
+                            .await;
                     }
                     anyhow::Ok(())
                 })
@@ -1971,15 +2398,9 @@ impl PickerDelegate for FileFinderDelegate {
                     ..Default::default()
                 };
                 let mut message = picker::HighlightedTextBuilder::default();
-                let template = t!("Create file {path}?");
-                match template.split_once("{path}") {
-                    Some((before, after)) => {
-                        message.push_plain(before);
-                        message.push_styled(project_path.path.display(path_style), path_highlight);
-                        message.push_plain(after);
-                    }
-                    None => message.push_plain(template),
-                }
+                message.push_plain("Create file ");
+                message.push_styled(project_path.path.display(path_style), path_highlight);
+                message.push_plain("?");
                 Some(picker::PreviewUpdate::message(message.build()))
             }
             _ => Some(picker::PreviewUpdate::from_path(
@@ -2014,29 +2435,17 @@ impl PickerDelegate for FileFinderDelegate {
         _window: &mut Window,
         _cx: &mut Context<Picker<Self>>,
     ) -> Vec<picker::PickerAction> {
-        let open_label = if self.selected_matches.len() > 1 {
-            t!("Open multiple")
+        let open_label: SharedString = if self.selected_matches.len() > 1 {
+            "Open multiple".into()
         } else {
-            t!("Open File")
+            "Open File".into()
         };
         vec![
-            picker::PickerAction::header(t!("Split…")),
-            picker::PickerAction::button(
-                tc!("split", "Left"),
-                pane::SplitLeft::default().boxed_clone(),
-            ),
-            picker::PickerAction::button(
-                tc!("split", "Right"),
-                pane::SplitRight::default().boxed_clone(),
-            ),
-            picker::PickerAction::button(
-                tc!("split", "Up"),
-                pane::SplitUp::default().boxed_clone(),
-            ),
-            picker::PickerAction::button(
-                tc!("split", "Down"),
-                pane::SplitDown::default().boxed_clone(),
-            ),
+            picker::PickerAction::header("Split…"),
+            picker::PickerAction::button("Left", pane::SplitLeft::default().boxed_clone()),
+            picker::PickerAction::button("Right", pane::SplitRight::default().boxed_clone()),
+            picker::PickerAction::button("Up", pane::SplitUp::default().boxed_clone()),
+            picker::PickerAction::button("Down", pane::SplitDown::default().boxed_clone()),
             picker::PickerAction::separator(),
             picker::PickerAction::button(open_label, menu::Confirm.boxed_clone()),
         ]
@@ -2060,6 +2469,7 @@ impl FileFinderDelegate {
 
         let start_icon = match path_match {
             Match::CreateNew(_) => Some(Icon::new(IconName::Plus).size(IconSize::Small)),
+            Match::Channel { .. } => Some(Icon::new(IconName::Hash).color(Color::Muted)),
             _ => maybe!({
                 if !settings.file_icons {
                     return None;
@@ -2072,7 +2482,7 @@ impl FileFinderDelegate {
         };
 
         let checkbox = checkbox.map(|checkbox| {
-            if matches!(path_match, Match::CreateNew(_)) {
+            if matches!(path_match, Match::CreateNew(_) | Match::Channel { .. }) {
                 div()
                     .flex_none()
                     .size(Checkbox::container_size())
@@ -2100,7 +2510,7 @@ impl FileFinderDelegate {
                     .size(IconSize::Small)
                     .into_any_element(),
             ),
-            Match::Search(_) => Some(
+            Match::Search(_) | Match::Absolute(_) | Match::Channel { .. } => Some(
                 div()
                     .flex_none()
                     .size(IconSize::Small.rems())

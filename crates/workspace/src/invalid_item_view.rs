@@ -1,22 +1,17 @@
-use std::{path::Path, sync::Arc};
+use std::{fmt, path::Path, sync::Arc};
 
-use gpui::{AnyElement, EventEmitter, FocusHandle, Focusable};
-use i18n::t;
+use gpui::{Entity, EventEmitter, FocusHandle, Focusable};
+use project::{ProjectPath, Worktree};
 use ui::{
     App, Button, ButtonCommon, ButtonStyle, Clickable, Context, FluentBuilder, InteractiveElement,
     KeyBinding, Label, LabelCommon, LabelSize, ParentElement, Render, SharedString, Styled as _,
     Window, h_flex, v_flex,
 };
-use util::paths::PathExt as _;
-use aaykra_actions::workspace::OpenWithSystem;
+use zed_actions::workspace::OpenWithSystem;
 
-use crate::{
-    Item,
-    item::{TabContentParams, file_tab_title},
-};
+use crate::{Item, ItemNavHistory, Workspace};
 
 /// A view to display when a certain buffer/image/other item fails to open.
-#[derive(Debug)]
 pub struct InvalidItemView {
     /// Which path was attempted to open.
     pub abs_path: Arc<Path>,
@@ -24,6 +19,8 @@ pub struct InvalidItemView {
     pub error: SharedString,
     is_local: bool,
     focus_handle: FocusHandle,
+    project_identity: Option<(Entity<Worktree>, ProjectPath)>,
+    nav_history: Option<ItemNavHistory>,
 }
 
 impl InvalidItemView {
@@ -37,27 +34,43 @@ impl InvalidItemView {
         Self {
             is_local,
             abs_path: Arc::from(abs_path),
-            error: {
-                let error = e.root_cause().to_string();
-                i18n::lookup(&error).unwrap_or_else(|| error.into())
-            },
+            error: format!("{}", e.root_cause()).into(),
             focus_handle: cx.focus_handle(),
+            project_identity: None,
+            nav_history: None,
         }
+    }
+
+    pub(crate) fn with_project_path(
+        mut self,
+        worktree: Entity<Worktree>,
+        project_path: ProjectPath,
+    ) -> Self {
+        self.project_identity = Some((worktree, project_path));
+        self
+    }
+
+    pub(crate) fn has_deleted_file(&self, cx: &App) -> bool {
+        self.project_identity
+            .as_ref()
+            .is_some_and(|(worktree, project_path)| {
+                Workspace::history_path_is_removed(worktree.read(cx), &project_path.path, cx)
+            })
+    }
+}
+
+impl fmt::Debug for InvalidItemView {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InvalidItemView")
+            .field("abs_path", &self.abs_path)
+            .field("error", &self.error)
+            .finish_non_exhaustive()
     }
 }
 
 impl Item for InvalidItemView {
     type Event = ();
-
-    fn tab_content(&self, params: TabContentParams, _: &Window, cx: &App) -> AnyElement {
-        let title = self.tab_content_text(params.detail.unwrap_or_default(), cx);
-        file_tab_title(&title, params.text_color(), &params)
-    }
-
-    fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
-        let path = self.abs_path.compact();
-        Some(path.to_string_lossy().into_owned().into())
-    }
 
     fn tab_content_text(&self, mut detail: usize, _: &App) -> SharedString {
         // Ensure we always render at least the filename.
@@ -82,6 +95,24 @@ impl Item for InvalidItemView {
         };
 
         SharedString::new(path.to_string_lossy())
+    }
+
+    fn active_project_path(&self, _: &App) -> Option<ProjectPath> {
+        self.project_identity
+            .as_ref()
+            .map(|(_, project_path)| project_path.clone())
+    }
+
+    fn set_nav_history(&mut self, history: ItemNavHistory, _: &mut Window, _: &mut Context<Self>) {
+        self.nav_history = Some(history);
+    }
+
+    fn deactivated(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, project_path)) = &self.project_identity
+            && let Some(history) = &mut self.nav_history
+        {
+            history.push_path(project_path.clone(), self.abs_path.to_path_buf(), cx);
+        }
     }
 }
 
@@ -108,7 +139,7 @@ impl Render for InvalidItemView {
                     v_flex()
                         .justify_center()
                         .gap_2()
-                        .child(h_flex().justify_center().child(t!("Could not open file")))
+                        .child(h_flex().justify_center().child("Could not open file"))
                         .child(
                             h_flex()
                                 .justify_center()
@@ -117,7 +148,7 @@ impl Render for InvalidItemView {
                         .when(self.is_local, |contents| {
                             contents.child(
                                 h_flex().justify_center().child(
-                                    Button::new("open-with-system", t!("Open in Default App"))
+                                    Button::new("open-with-system", "Open in Default App")
                                         .on_click(move |_, _, cx| {
                                             cx.open_with_system(&abs_path);
                                         })

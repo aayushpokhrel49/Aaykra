@@ -10,6 +10,7 @@ workspace = true
 
 [lib]
 path = "src/markdown_preview.rs"
+doctest = false
 
 [features]
 test-support = []
@@ -19,11 +20,9 @@ anyhow.workspace = true
 db.workspace = true
 editor.workspace = true
 gpui.workspace = true
-i18n.workspace = true
 language.workspace = true
 log.workspace = true
 markdown.workspace = true
-mermaid_render.workspace = true
 project.workspace = true
 settings.workspace = true
 theme.workspace = true
@@ -32,7 +31,7 @@ ui.workspace = true
 urlencoding.workspace = true
 util.workspace = true
 workspace.workspace = true
-aaykra_actions.workspace = true
+zed_actions.workspace = true
 
 [dev-dependencies]
 buffer_diff.workspace = true

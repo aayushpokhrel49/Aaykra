@@ -4,10 +4,9 @@ use crate::{
 use anyhow::Context as _;
 use gpui::{
     AnyEntity, AnyView, App, AppContext as _, AsyncApp, AsyncWindowContext, ClickEvent, Context,
-    DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, PromptButton, PromptLevel, Render,
-    ScrollHandle, Task, TextStyleRefinement, UnderlineStyle, WeakEntity,
+    DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, PromptLevel, Render, ScrollHandle,
+    Task, TextStyleRefinement, UnderlineStyle, WeakEntity,
 };
-use i18n::t;
 use markdown::{CopyButtonVisibility, Markdown, MarkdownElement, MarkdownStyle};
 use parking_lot::Mutex;
 use project::project_settings::ProjectSettings;
@@ -366,23 +365,23 @@ impl Render for LanguageServerPrompt {
                                             "copy-description",
                                             request.message.clone(),
                                         )
-                                        .tooltip_label(t!("Copy Description")),
+                                        .tooltip_label("Copy Description"),
                                     )
                                     .child(
                                         IconButton::new(close_id, close_icon)
                                             .tooltip(move |_window, cx| {
                                                 if suppress {
                                                     Tooltip::with_meta(
-                                                        t!("Suppress"),
+                                                        "Suppress",
                                                         Some(&SuppressNotification),
-                                                        t!("Click to close"),
+                                                        "Click to close",
                                                         cx,
                                                     )
                                                 } else {
                                                     Tooltip::with_meta(
-                                                        t!("Close"),
+                                                        "Close",
                                                         Some(&menu::Cancel),
-                                                        t!("Suppress with shift-click"),
+                                                        "Suppress with shift-click",
                                                         cx,
                                                     )
                                                 }
@@ -487,8 +486,11 @@ pub mod simple_message_notification {
         AnyElement, DismissEvent, EventEmitter, FocusHandle, Focusable, ParentElement, Render,
         ScrollHandle, SharedString, Styled, Task,
     };
-    use i18n::t;
-    use ui::{CopyButton, Tooltip, WithScrollbar, prelude::*};
+    use ui::{
+        ContextMenu, CopyButton, PopoverMenu, SplitButton, SplitButtonStyle, Tooltip,
+        WithScrollbar, prelude::*,
+    };
+    use util::ResultExt as _;
 
     use crate::SuppressNotification;
     use crate::workspace_error::{
@@ -669,6 +671,7 @@ pub mod simple_message_notification {
         secondary_icon: Option<ActionIcon>,
         secondary_icon_color: Option<Color>,
         secondary_on_click: Option<Arc<dyn Fn(&mut Window, &mut Context<Self>)>>,
+        secondary_menu_entries: Vec<(SharedString, Arc<dyn Fn(&mut Window, &mut Context<Self>)>)>,
         more_info_message: Option<SharedString>,
         more_info_url: Option<Arc<str>>,
         show_close_button: bool,
@@ -721,6 +724,7 @@ pub mod simple_message_notification {
                 secondary_icon: None,
                 secondary_icon_color: None,
                 secondary_on_click: None,
+                secondary_menu_entries: Vec::new(),
                 more_info_message: None,
                 more_info_url: None,
                 show_close_button: true,
@@ -819,6 +823,52 @@ pub mod simple_message_notification {
             self
         }
 
+        /// Adds an entry to a dropdown attached to the secondary action button,
+        /// turning it into a split button. Like the buttons themselves, choosing
+        /// an entry dismisses the notification.
+        pub fn secondary_menu_entry<S, F>(mut self, label: S, on_click: F) -> Self
+        where
+            S: Into<SharedString>,
+            F: 'static + Fn(&mut Window, &mut Context<Self>),
+        {
+            self.secondary_menu_entries
+                .push((label.into(), Arc::new(on_click)));
+            self
+        }
+
+        fn render_secondary_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+            let notification = cx.weak_entity();
+            let entries = self.secondary_menu_entries.clone();
+            PopoverMenu::new(("notification-secondary-menu", cx.entity_id()))
+                .trigger_with_tooltip(
+                    IconButton::new(
+                        ("notification-secondary-menu-trigger", cx.entity_id()),
+                        IconName::ChevronDown,
+                    )
+                    .icon_size(IconSize::XSmall)
+                    .icon_color(Color::Muted),
+                    Tooltip::text("More Options"),
+                )
+                .menu(move |window, cx| {
+                    let entries = entries.clone();
+                    let notification = notification.clone();
+                    Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                        entries.into_iter().fold(menu, |menu, (label, on_click)| {
+                            let notification = notification.clone();
+                            menu.entry(label, None, move |window, cx| {
+                                notification
+                                    .update(cx, |this, cx| {
+                                        on_click(window, cx);
+                                        this.dismiss(cx);
+                                    })
+                                    .log_err();
+                            })
+                        })
+                    }))
+                })
+                .into_any_element()
+        }
+
         pub fn more_info_message<S>(mut self, message: S) -> Self
         where
             S: Into<SharedString>,
@@ -873,6 +923,12 @@ pub mod simple_message_notification {
         pub fn copy_text<S: Into<SharedString>>(mut self, text: S) -> Self {
             self.copy_text = Some(text.into());
             self
+        }
+
+        /// The text copied to the clipboard; for error notifications, the full message.
+        #[cfg(any(test, feature = "test-support"))]
+        pub fn copied_text(&self) -> Option<&SharedString> {
+            self.copy_text.as_ref()
         }
 
         fn auto_dismiss(mut self, severity: ErrorSeverity, cx: &mut Context<Self>) -> Self {
@@ -1002,7 +1058,7 @@ pub mod simple_message_notification {
                 .when_some(copy_text, |el, text| {
                     el.child(
                         CopyButton::new("copy-notification-message", text)
-                            .tooltip_label(t!("Copy Message")),
+                            .tooltip_label("Copy Message"),
                     )
                 })
                 .when(show_close_button, |el| {
@@ -1011,20 +1067,20 @@ pub mod simple_message_notification {
                             .tooltip(move |_window, cx| {
                                 if suppress {
                                     Tooltip::with_meta(
-                                        t!("Suppress"),
+                                        "Suppress",
                                         Some(&SuppressNotification),
-                                        t!("Click to Close"),
+                                        "Click to Close",
                                         cx,
                                     )
                                 } else if show_suppress_button {
                                     Tooltip::with_meta(
-                                        t!("Close"),
+                                        "Close",
                                         Some(&menu::Cancel),
-                                        t!("Shift-click to Suppress"),
+                                        "Shift-click to Suppress",
                                         cx,
                                     )
                                 } else {
-                                    Tooltip::for_action(t!("Close"), &menu::Cancel, cx)
+                                    Tooltip::for_action("Close", &menu::Cancel, cx)
                                 }
                             })
                             .on_click(cx.listener(move |_, _, _, cx| {
@@ -1063,8 +1119,8 @@ pub mod simple_message_notification {
                             }
                         })
                 }))
-                .children(self.secondary_message.iter().map(|message| {
-                    Button::new(("notification-secondary", cx.entity_id()), message.clone())
+                .children(self.secondary_message.clone().map(|message| {
+                    let button = Button::new(("notification-secondary", cx.entity_id()), message)
                         .when_some(self.button_style, |button, style| button.style(style))
                         .label_size(LabelSize::Small)
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1081,7 +1137,14 @@ pub mod simple_message_notification {
                                 IconPosition::Start => button.start_icon(element),
                                 IconPosition::End => button.end_icon(element),
                             }
-                        })
+                        });
+                    if self.secondary_menu_entries.is_empty() {
+                        button.into_any_element()
+                    } else {
+                        SplitButton::new(button, self.render_secondary_menu(cx))
+                            .style(SplitButtonStyle::Transparent)
+                            .into_any_element()
+                    }
                 }))
                 .child(
                     h_flex().w_full().justify_end().children(
@@ -1212,7 +1275,7 @@ pub mod simple_message_notification {
             });
 
             let with_primary_action = cx.new(|cx| {
-                MessageNotification::new("A new version of Aaykra is available for download.", cx)
+                MessageNotification::new("A new version of Zed is available for download.", cx)
                     .with_title("Update Available")
                     .primary_message("Restart Now")
                     .primary_icon(IconName::ArrowCircle)
@@ -1315,7 +1378,7 @@ pub mod simple_message_notification {
                     "Linux desktop portal initialization failed.".into()
                 }
                 fn secondary_message(&self) -> Option<SharedString> {
-                    Some("Aaykra needs an xdg-desktop-portal implementation to open files.".into())
+                    Some("Zed needs an xdg-desktop-portal implementation to open files.".into())
                 }
                 fn severity(&self) -> ErrorSeverity {
                     ErrorSeverity::Critical
@@ -1333,13 +1396,13 @@ pub mod simple_message_notification {
             struct UpdateRequiredError;
             impl WorkspaceError for UpdateRequiredError {
                 fn primary_message(&self) -> SharedString {
-                    "An update is required to continue using Aaykra AI.".into()
+                    "An update is required to continue using Zed AI.".into()
                 }
                 fn severity(&self) -> ErrorSeverity {
                     ErrorSeverity::Critical
                 }
                 fn primary_action(&self) -> ErrorAction {
-                    ErrorAction::link("Update Aaykra", "https://zed.dev/releases")
+                    ErrorAction::link("Update Zed", "https://zed.dev/releases")
                 }
                 fn secondary_action(&self) -> Option<ErrorAction> {
                     Some(ErrorAction::dismiss())
@@ -1571,7 +1634,7 @@ where
             Ok(value) => Some(value),
             Err(err) => {
                 log::error!("Showing error notification in workspace: {err:?}");
-                workspace.show_error(t!("Error: {error}", error = err).to_string(), cx);
+                workspace.show_error(format!("Error: {err}"), cx);
                 None
             }
         }
@@ -1586,7 +1649,7 @@ where
             Ok(value) => Some(value),
             Err(err) => {
                 log::error!("{err:?}");
-                let message = t!("Error: {error}", error = err).to_string();
+                let message = format!("Error: {err}");
                 workspace
                     .update(cx, |workspace, cx| workspace.show_error(message, cx))
                     .ok();
@@ -1599,8 +1662,8 @@ where
         match self {
             Ok(value) => Some(value),
             Err(err) => {
-                log::error!("Showing error notification in app: {err}");
-                let message = t!("Error: {error}", error = err).to_string();
+                let message = format!("Error: {err}");
+                log::error!("Showing error notification in app: {message}");
                 show_app_notification(workspace_error_notification_id(), cx, {
                     move |cx| {
                         cx.new({
@@ -1686,13 +1749,7 @@ where
                         display.push('.');
                     }
                     let detail = f(err, window, cx).unwrap_or(display);
-                    window.prompt(
-                        PromptLevel::Critical,
-                        &msg,
-                        Some(&detail),
-                        &[PromptButton::ok(t!("OK"))],
-                        cx,
-                    )
+                    window.prompt(PromptLevel::Critical, &msg, Some(&detail), &["OK"], cx)
                 }) {
                     prompt.await.ok();
                 }

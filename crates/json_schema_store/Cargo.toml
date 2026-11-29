@@ -10,6 +10,7 @@ workspace = true
 
 [lib]
 path = "src/json_schema_store.rs"
+doctest = false
 
 [features]
 default = []
@@ -27,8 +28,8 @@ collections.workspace = true
 dap.workspace = true
 parking_lot.workspace = true
 extension.workspace = true
+feature_flags.workspace = true
 gpui.workspace = true
-i18n.workspace = true
 language.workspace = true
 paths.workspace = true
 project.workspace = true

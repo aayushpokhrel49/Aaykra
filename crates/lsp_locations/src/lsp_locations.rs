@@ -15,7 +15,6 @@ use gpui::{
     EventEmitter, FocusHandle, Focusable, HighlightStyle, StyledText, Subscription, Task,
     TextStyle, WeakEntity, prelude::*,
 };
-use i18n::t;
 use language::{Buffer, HighlightId, LanguageAwareStyling};
 use picker::{Picker, PickerDelegate};
 use project::{Location, LocationLink, Project, ProjectPath};
@@ -260,7 +259,7 @@ fn show_no_results_toast(
             workspace.show_toast(
                 Toast::new(
                     NotificationId::unique::<NoLspResults>(),
-                    kind.empty_message().to_string(),
+                    kind.empty_message(),
                 )
                 .autohide(),
                 cx,
@@ -279,25 +278,25 @@ pub enum LspPickerKind {
 }
 
 impl LspPickerKind {
-    fn placeholder(self) -> SharedString {
+    fn placeholder(self) -> &'static str {
         match self {
-            LspPickerKind::References => t!("Filter references…"),
-            LspPickerKind::Definition => t!("Filter definitions…"),
-            LspPickerKind::Declaration => t!("Filter declarations…"),
-            LspPickerKind::Implementation => t!("Filter implementations…"),
-            LspPickerKind::TypeDefinition => t!("Filter type definitions…"),
+            LspPickerKind::References => "Filter references…",
+            LspPickerKind::Definition => "Filter definitions…",
+            LspPickerKind::Declaration => "Filter declarations…",
+            LspPickerKind::Implementation => "Filter implementations…",
+            LspPickerKind::TypeDefinition => "Filter type definitions…",
         }
     }
 
     /// Message shown when the query produces no results, so the command does not
     /// appear to silently do nothing.
-    fn empty_message(self) -> SharedString {
+    fn empty_message(self) -> &'static str {
         match self {
-            LspPickerKind::References => t!("No references found"),
-            LspPickerKind::Definition => t!("No definitions found"),
-            LspPickerKind::Declaration => t!("No declarations found"),
-            LspPickerKind::Implementation => t!("No implementations found"),
-            LspPickerKind::TypeDefinition => t!("No type definitions found"),
+            LspPickerKind::References => "No references found",
+            LspPickerKind::Definition => "No definitions found",
+            LspPickerKind::Declaration => "No declarations found",
+            LspPickerKind::Implementation => "No implementations found",
+            LspPickerKind::TypeDefinition => "No type definitions found",
         }
     }
 
@@ -690,7 +689,7 @@ impl PickerDelegate for LspLocationsDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> std::sync::Arc<str> {
-        self.kind.placeholder().as_ref().into()
+        self.kind.placeholder().into()
     }
 
     fn match_count(&self) -> usize {
@@ -1148,7 +1147,8 @@ mod tests {
         let screen_coord = cx
             .editor(|editor, _, cx| editor.pixel_position_of_cursor(cx))
             .unwrap();
-        cx.simulate_click(screen_coord, gpui::Modifiers::secondary_key());
+        let modifiers = cx.read(gpui::Modifiers::secondary_key);
+        cx.simulate_click(screen_coord, modifiers);
         cx.run_until_parked();
 
         assert!(
@@ -1433,7 +1433,7 @@ mod tests {
         let modifiers = Modifiers {
             shift,
             alt: split,
-            ..Modifiers::secondary_key()
+            ..cx.read(Modifiers::secondary_key)
         };
         let mut expected_requests = Vec::new();
         let query = lsp::TextDocumentPositionParams {
@@ -1570,9 +1570,11 @@ mod tests {
             .editor(|editor, _, cx| editor.pixel_position_of_cursor(cx))
             .expect("click pixel");
         if empty_hover {
-            cx.simulate_mouse_move(position, None, Modifiers::secondary_key());
+            let modifiers = cx.read(Modifiers::secondary_key);
+            cx.simulate_mouse_move(position, None, modifiers);
         }
-        cx.simulate_click(position, Modifiers::secondary_key());
+        let modifiers = cx.read(Modifiers::secondary_key);
+        cx.simulate_click(position, modifiers);
         cx.simulate_modifiers_change(Modifiers::none());
         (cx, requests)
     }

@@ -6,13 +6,15 @@ use gpui::{
     MouseButton, ParentElement, StatefulInteractiveElement, Styled, WeakEntity, Window,
     WindowButtonLayout, WindowControlArea, div, px,
 };
+use project::DisableAiSettings;
+use settings::Settings;
 use smallvec::SmallVec;
 use std::mem;
 use ui::{
     prelude::*,
     utils::{TRAFFIC_LIGHT_PADDING, platform_title_bar_height},
 };
-use workspace::MultiWorkspace;
+use workspace::{MultiWorkspace, SidebarRenderState, SidebarSide};
 
 use crate::{
     platforms::{platform_linux, platform_windows},
@@ -22,6 +24,29 @@ use crate::{
 pub use system_window_tabs::{
     DraggedWindowTab, MergeAllWindows, MoveTabToNewWindow, ShowNextWindowTab, ShowPreviousWindowTab,
 };
+
+/// With client-side decorations, the title bar is pulled over the window frame's
+/// border to avoid a transparent gap in the rounded corners, and a border in the
+/// title bar's own color insets its content back by the same amount. Headers that
+/// render window controls in place of the title bar use this to apply the same
+/// insets as padding, so the controls stay on the same pixel.
+///
+/// `pad_bottom` should be false when the header already has a bottom border of
+/// its own occupying that space.
+pub fn apply_title_bar_insets<E: Styled + FluentBuilder>(
+    header: E,
+    left_window_controls: bool,
+    right_window_controls: bool,
+    pad_bottom: bool,
+) -> E {
+    let inset = theme::CLIENT_SIDE_DECORATION_BORDER;
+    header
+        .mt(-inset)
+        .pt(inset)
+        .when(pad_bottom, |header| header.pb(inset))
+        .when(left_window_controls, |header| header.pl(inset))
+        .when(right_window_controls, |header| header.pr(inset))
+}
 
 pub struct PlatformTitleBar {
     id: ElementId,
@@ -97,6 +122,18 @@ impl PlatformTitleBar {
 
     pub fn init(cx: &mut App) {
         SystemWindowTabs::init(cx);
+    }
+
+    fn sidebar_render_state(&self, cx: &App) -> SidebarRenderState {
+        self.multi_workspace
+            .as_ref()
+            .and_then(|mw| mw.upgrade())
+            .map(|mw| mw.read(cx).sidebar_render_state(cx))
+            .unwrap_or_default()
+    }
+
+    pub fn is_multi_workspace_enabled(cx: &App) -> bool {
+        !DisableAiSettings::get_global(cx).disable_ai
     }
 }
 
@@ -176,6 +213,7 @@ impl Render for PlatformTitleBar {
         let children = mem::take(&mut self.children);
 
         let button_layout = self.effective_button_layout(&decorations, cx);
+        let sidebar = self.sidebar_render_state(cx);
 
         let title_bar = h_flex()
             .window_control_area(WindowControlArea::Drag)
@@ -228,7 +266,7 @@ impl Render for PlatformTitleBar {
                     )
             })
             .map(|this| {
-                let show_left_controls = true;
+                let show_left_controls = !(sidebar.open && sidebar.side == SidebarSide::Left);
 
                 if window.is_fullscreen() || window.is_simple_fullscreen() {
                     this.pl_2()
@@ -252,16 +290,20 @@ impl Render for PlatformTitleBar {
             .map(|el| match decorations {
                 Decorations::Server => el,
                 Decorations::Client { tiling, .. } => el
-                    .when(!(tiling.top || tiling.right), |el| {
-                        el.rounded_tr(theme::CLIENT_SIDE_DECORATION_ROUNDING)
-                    })
-                    .when(!(tiling.top || tiling.left), |el| {
-                        el.rounded_tl(theme::CLIENT_SIDE_DECORATION_ROUNDING)
-                    })
-                    // this border is to avoid a transparent gap in the rounded corners
-                    .mt(px(-1.))
-                    .mb(px(-1.))
-                    .border(px(1.))
+                    .when(
+                        !(tiling.top || tiling.right)
+                            && !(sidebar.open && sidebar.side == SidebarSide::Right),
+                        |el| el.rounded_tr(theme::CLIENT_SIDE_DECORATION_ROUNDING),
+                    )
+                    .when(
+                        !(tiling.top || tiling.left)
+                            && !(sidebar.open && sidebar.side == SidebarSide::Left),
+                        |el| el.rounded_tl(theme::CLIENT_SIDE_DECORATION_ROUNDING),
+                    )
+                    // Keep in sync with `apply_title_bar_insets`.
+                    .mt(-theme::CLIENT_SIDE_DECORATION_BORDER)
+                    .mb(-theme::CLIENT_SIDE_DECORATION_BORDER)
+                    .border(theme::CLIENT_SIDE_DECORATION_BORDER)
                     .border_color(titlebar_color),
             })
             .bg(titlebar_color)
@@ -280,7 +322,7 @@ impl Render for PlatformTitleBar {
             .when(
                 !window.is_fullscreen() && !window.is_simple_fullscreen(),
                 |title_bar| {
-                    let show_right_controls = true;
+                    let show_right_controls = !(sidebar.open && sidebar.side == SidebarSide::Right);
 
                     let title_bar = title_bar.children(
                         show_right_controls

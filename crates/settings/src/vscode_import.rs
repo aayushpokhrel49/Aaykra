@@ -4,10 +4,11 @@ use collections::HashMap;
 use fs::Fs;
 use gpui::Rgba;
 use paths::{cursor_settings_file_paths, vscode_settings_file_paths};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::{
     num::{NonZeroU32, NonZeroUsize},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -180,14 +181,21 @@ impl VsCodeSettings {
 
     pub fn settings_content(&self) -> SettingsContent {
         SettingsContent {
-            agent_chat: None,
+            agent: self.agent_settings_content(),
+            agent_servers: None,
+            audio: None,
             auto_update: None,
             base_keymap: Some(BaseKeymapContent::VSCode),
+            calls: None,
+            collaboration_panel: None,
+            command_palette: self
+                .read_u64("workbench.commandPalette.history")
+                .map(|history| CommandPaletteSettingsContent {
+                    use_command_history: Some(history > 0),
+                }),
+            copilot: None,
             credentials_url: None,
-            debugger: self.side_bar_on_right().then(|| DebuggerSettingsContent {
-                dock: Some(DockPosition::Right),
-                ..DebuggerSettingsContent::default()
-            }),
+            debugger: None,
             diagnostics: None,
             editor: self.editor_settings_content(),
             extension: ExtensionSettingsContent::default(),
@@ -195,13 +203,17 @@ impl VsCodeSettings {
             file_finder: None,
             git: self.git_settings_content(),
             git_panel: self.git_panel_settings_content(),
+            git_graph: None,
             global_lsp_settings: skip_default(GlobalLspSettingsContent {
                 semantic_token_rules: self.semantic_token_rules(),
                 ..GlobalLspSettingsContent::default()
             }),
+            helix_mode: None,
             hide_mouse: None,
             image_viewer: None,
             markdown_preview: None,
+            journal: None,
+            language_models: None,
             line_indicator_format: None,
             log: None,
             node: self.node_binary_settings(),
@@ -210,12 +222,6 @@ impl VsCodeSettings {
             preview_tabs: self.preview_tabs_settings_content(),
             project: self.project_settings_content(),
             project_panel: self.project_panel_settings_content(),
-            search_panel: self
-                .side_bar_on_right()
-                .then(|| SearchPanelSettingsContent {
-                    dock: Some(DockSide::Right),
-                    ..SearchPanelSettingsContent::default()
-                }),
             proxy: self.read_string("http.proxy"),
             reduce_motion: self.read_enum("workbench.reduceMotion", |s| match s {
                 "on" => Some(ReduceMotionMode::On),
@@ -223,19 +229,34 @@ impl VsCodeSettings {
                 _ => None,
             }),
             remote: RemoteSettingsContent::default(),
+            repl: None,
             server_url: None,
             session: None,
             status_bar: self.status_bar_settings_content(),
-            activity_bar: self.activity_bar_settings_content(),
             tab_bar: self.tab_bar_settings_content(),
+            tab_switcher: None,
             tabs: self.item_settings_content(),
+            telemetry: self.telemetry_settings_content(),
             terminal: self.terminal_settings_content(),
             theme: Box::new(self.theme_settings_content()),
             title_bar: None,
+            vim: None,
+            vim_mode: None,
             workspace: self.workspace_settings_content(),
+            which_key: None,
             modeline_lines: None,
+            feature_flags: None,
             instrumentation: None,
         }
+    }
+
+    fn agent_settings_content(&self) -> Option<AgentSettingsContent> {
+        let enabled = self.read_bool("chat.agent.enabled");
+        skip_default(AgentSettingsContent {
+            enabled: enabled,
+            button: enabled,
+            ..Default::default()
+        })
     }
 
     fn editor_settings_content(&self) -> EditorSettingsContent {
@@ -280,6 +301,7 @@ impl VsCodeSettings {
             hover_popover_hiding_delay: self.read_u64("editor.hover.hidingDelay").map(Into::into),
             inline_code_actions: None,
             code_lens: None,
+            jupyter: None,
             lsp_document_colors: None,
             lsp_document_links: self.read_bool("editor.links"),
             lsp_highlight_debounce: None,
@@ -502,19 +524,10 @@ impl VsCodeSettings {
         })
     }
 
-    fn side_bar_on_right(&self) -> bool {
-        self.read_str("workbench.sideBar.location") == Some("right")
-    }
-
-    fn side_bar_dock(&self) -> Option<DockSide> {
-        self.side_bar_on_right().then_some(DockSide::Right)
-    }
-
     fn git_panel_settings_content(&self) -> Option<GitPanelSettingsContent> {
         skip_default(GitPanelSettingsContent {
             button: self.read_bool("git.enabled"),
             fallback_branch_name: self.read_string("git.defaultBranchName"),
-            dock: self.side_bar_on_right().then_some(DockPosition::Right),
             ..Default::default()
         })
     }
@@ -522,6 +535,7 @@ impl VsCodeSettings {
     fn project_settings_content(&self) -> ProjectSettingsContent {
         ProjectSettingsContent {
             all_languages: AllLanguageSettingsContent {
+                edit_predictions: self.edit_predictions_settings_content(),
                 defaults: self.default_language_settings_content(),
                 languages: Default::default(),
                 file_types: self.file_types(),
@@ -530,14 +544,24 @@ impl VsCodeSettings {
             lsp: Default::default(),
             terminal: None,
             dap: Default::default(),
+            context_servers: self.context_servers(),
+            context_server_timeout: None,
             load_direnv: None,
             git_hosting_providers: None,
+            disable_ai: None,
         }
     }
 
     fn default_language_settings_content(&self) -> LanguageSettingsContent {
         LanguageSettingsContent {
             allow_rewrap: None,
+            soft_wrap_indent: self.read_enum("editor.wrappingIndent", |s| match s {
+                "none" => Some(SoftWrapIndent::None),
+                "same" => Some(SoftWrapIndent::Same),
+                "indent" => Some(SoftWrapIndent::ExtraOne),
+                "deepIndent" => Some(SoftWrapIndent::ExtraTwo),
+                _ => None,
+            }),
             always_treat_brackets_as_autoclosed: None,
             auto_indent: None,
             auto_indent_on_paste: self.read_bool("editor.formatOnPaste"),
@@ -553,6 +577,7 @@ impl VsCodeSettings {
                 ..Default::default()
             }),
             debuggers: None,
+            edit_predictions_disabled_in: None,
             enable_language_server: None,
             ensure_final_newline_on_save: self.read_bool("files.insertFinalNewline"),
             line_ending: self.read_enum("files.eol", |s| match s {
@@ -604,6 +629,7 @@ impl VsCodeSettings {
             show_completion_documentation: None,
             colorize_brackets: self.read_bool("editor.bracketPairColorization.enabled"),
             show_completions_on_input: self.read_bool("editor.suggestOnTriggerCharacters"),
+            show_edit_predictions: self.read_bool("editor.inlineSuggest.enabled"),
             show_whitespaces: self.read_enum("editor.renderWhitespace", |s| {
                 Some(match s {
                     "boundary" => ShowWhitespaceSetting::Boundary,
@@ -660,6 +686,26 @@ impl VsCodeSettings {
         skip_default(FileTypeMap(associations))
     }
 
+    fn edit_predictions_settings_content(&self) -> Option<EditPredictionSettingsContent> {
+        let mut disabled_globs = self
+            .read_value("cursor.general.globalCursorIgnoreList")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|glob| !glob.is_empty() && *glob != SplicingVec::REST)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if disabled_globs.is_empty() {
+            return None;
+        }
+        disabled_globs.push(SplicingVec::REST.to_owned());
+
+        Some(EditPredictionSettingsContent {
+            disabled_globs: Some(SplicingVec::from(disabled_globs)),
+            ..EditPredictionSettingsContent::default()
+        })
+    }
+
     fn outline_panel_settings_content(&self) -> Option<OutlinePanelSettingsContent> {
         skip_default(OutlinePanelSettingsContent {
             file_icons: self.read_bool("outline.icons"),
@@ -671,7 +717,6 @@ impl VsCodeSettings {
                 }
             }),
             git_status: self.read_bool("git.decorations.enabled"),
-            dock: self.side_bar_dock(),
             ..Default::default()
         })
     }
@@ -697,6 +742,38 @@ impl VsCodeSettings {
             }),
             ..Default::default()
         })
+    }
+
+    fn context_servers(&self) -> HashMap<Arc<str>, ContextServerSettingsContent> {
+        #[derive(Deserialize)]
+        struct VsCodeContextServerCommand {
+            command: PathBuf,
+            args: Option<Vec<String>>,
+            env: Option<HashMap<String, String>>,
+            // note: we don't support envFile and type
+        }
+        let Some(mcp) = self.read_value("mcp").and_then(|v| v.as_object()) else {
+            return Default::default();
+        };
+        mcp.iter()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.clone().into(),
+                    ContextServerSettingsContent::Stdio {
+                        enabled: true,
+                        remote: false,
+                        command: serde_json::from_value::<VsCodeContextServerCommand>(v.clone())
+                            .ok()
+                            .map(|cmd| ContextServerCommand {
+                                path: cmd.command,
+                                args: cmd.args.unwrap_or_default(),
+                                env: cmd.env,
+                                timeout: None,
+                            })?,
+                    },
+                ))
+            })
+            .collect()
     }
 
     fn item_settings_content(&self) -> Option<ItemSettingsContent> {
@@ -759,22 +836,6 @@ impl VsCodeSettings {
         })
     }
 
-    fn activity_bar_settings_content(&self) -> Option<ActivityBarSettingsContent> {
-        skip_default(ActivityBarSettingsContent {
-            show: self
-                .read_str("workbench.activityBar.location")
-                .and_then(|location| (location == "hidden").then_some(false)),
-            position: self.read_str("workbench.sideBar.location").and_then(
-                |location| match location {
-                    "left" => Some(ActivityBarPosition::Left),
-                    "right" => Some(ActivityBarPosition::Right),
-                    _ => None,
-                },
-            ),
-            icon_size: None,
-        })
-    }
-
     fn status_bar_settings_content(&self) -> Option<StatusBarSettingsContent> {
         skip_default(StatusBarSettingsContent {
             show: self.read_bool("workbench.statusBar.visible"),
@@ -783,6 +844,7 @@ impl VsCodeSettings {
             cursor_position_button: None,
             line_endings_button: None,
             active_encoding_button: None,
+            pending_keystrokes_indicator: None,
         })
     }
 
@@ -794,7 +856,7 @@ impl VsCodeSettings {
             button: None,
             title_tooltip_delay: None,
             default_width: None,
-            dock: self.side_bar_dock(),
+            dock: None,
             drag_and_drop: None,
             entry_spacing: None,
             file_icons: None,
@@ -830,11 +892,6 @@ impl VsCodeSettings {
             starts_open: None,
             sticky_scroll: None,
             auto_open: None,
-            open_mode: self.read_enum("workbench.list.openMode", |s| match s {
-                "singleClick" => Some(ProjectPanelOpenMode::SingleClick),
-                "doubleClick" => Some(ProjectPanelOpenMode::DoubleClick),
-                _ => None,
-            }),
             diagnostic_badges: None,
             git_status_indicator: None,
         };
@@ -848,6 +905,22 @@ impl VsCodeSettings {
         }
 
         skip_default(project_panel_settings)
+    }
+
+    fn telemetry_settings_content(&self) -> Option<TelemetrySettingsContent> {
+        self.read_enum("telemetry.telemetryLevel", |level| {
+            let (metrics, diagnostics) = match level {
+                "all" => (true, true),
+                "error" | "crash" => (false, true),
+                "off" => (false, false),
+                _ => return None,
+            };
+            Some(TelemetrySettingsContent {
+                metrics: Some(metrics),
+                diagnostics: Some(diagnostics),
+                anthropic_retention: None,
+            })
+        })
     }
 
     fn terminal_settings_content(&self) -> Option<TerminalSettingsContent> {
@@ -950,7 +1023,6 @@ impl VsCodeSettings {
     fn theme_settings_content(&self) -> ThemeSettingsContent {
         let (buffer_font_family, buffer_font_fallbacks) = self.read_fonts("editor.fontFamily");
         ThemeSettingsContent {
-            ui_language: None,
             ui_font_size: None,
             ui_font_family: None,
             ui_font_fallbacks: None,
@@ -962,11 +1034,12 @@ impl VsCodeSettings {
             buffer_font_weight: self.read_f32("editor.fontWeight").map(FontWeightContent),
             buffer_line_height: None,
             buffer_font_features: None,
+            agent_ui_font_family: None,
+            agent_ui_font_size: None,
+            agent_buffer_font_family: None,
+            agent_buffer_font_size: None,
             git_commit_buffer_font_size: None,
-            markdown_preview_font_family: None,
-            markdown_preview_code_font_family: None,
-            markdown_preview_font_size: None,
-            markdown_preview_theme: None,
+            mermaid_font_family: None,
             theme: None,
             icon_theme: None,
             ui_density: None,
@@ -981,6 +1054,7 @@ impl VsCodeSettings {
             active_pane_modifiers: self.active_pane_modifiers(),
             accessible_mode: None,
             text_rendering_mode: None,
+            use_display_p3: None,
             autosave: self.read_enum("files.autoSave", |s| match s {
                 "off" => Some(AutosaveSetting::Off),
                 "afterDelay" => Some(AutosaveSetting::AfterDelay {
@@ -1016,6 +1090,7 @@ impl VsCodeSettings {
             } else {
                 None
             },
+            on_new_window: None,
             on_last_window_closed: None,
             pane_split_direction_horizontal: None,
             pane_split_direction_vertical: None,
@@ -1173,6 +1248,88 @@ mod tests {
             .unwrap()
             .settings_content()
             .reduce_motion
+    }
+
+    #[test]
+    fn test_import_disabled_globs_extends_inherited_patterns() -> Result<()> {
+        for (ignore_list, expected_imported, expected_merged) in [
+            (
+                serde_json::json!(["**/build/**", "**/cache/**"]),
+                serde_json::json!(["**/build/**", "**/cache/**", "..."]),
+                serde_json::json!(["**/build/**", "**/cache/**", "**/inherited/**"]),
+            ),
+            (
+                serde_json::json!(["**/build/**", "", false, null, 1, {}, []]),
+                serde_json::json!(["**/build/**", "..."]),
+                serde_json::json!(["**/build/**", "**/inherited/**"]),
+            ),
+            (
+                serde_json::json!(["...", "**/build/**", false]),
+                serde_json::json!(["**/build/**", "..."]),
+                serde_json::json!(["**/build/**", "**/inherited/**"]),
+            ),
+            (
+                serde_json::json!(["**/inherited/**", "**/build/**"]),
+                serde_json::json!(["**/inherited/**", "**/build/**", "..."]),
+                serde_json::json!(["**/inherited/**", "**/build/**"]),
+            ),
+        ] {
+            let content = serde_json::json!({
+                "cursor.general.globalCursorIgnoreList": ignore_list,
+            });
+            let imported =
+                VsCodeSettings::from_str(&content.to_string(), VsCodeSettingsSource::Cursor)?
+                    .settings_content();
+            let imported = imported
+                .project
+                .all_languages
+                .edit_predictions
+                .context("imported edit prediction settings")?;
+            assert_eq!(
+                serde_json::to_value(&imported.disabled_globs)?,
+                expected_imported
+            );
+
+            let mut inherited = EditPredictionSettingsContent {
+                disabled_globs: Some(SplicingVec::from(vec!["**/inherited/**".to_string()])),
+                ..Default::default()
+            };
+            inherited.merge_from(&imported);
+            assert_eq!(
+                serde_json::to_value(&inherited.disabled_globs)?,
+                expected_merged
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_import_disabled_globs_omits_empty_results() -> Result<()> {
+        let inherited = AllLanguageSettingsContent {
+            edit_predictions: Some(EditPredictionSettingsContent {
+                disabled_globs: Some(SplicingVec::from(vec!["**/inherited/**".to_string()])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for content in [
+            r#"{"cursor.general.globalCursorIgnoreList": "**/build/**"}"#,
+            r#"{"cursor.general.globalCursorIgnoreList": ["..."]}"#,
+            r#"{"cursor.general.globalCursorIgnoreList": [""]}"#,
+            r#"{"cursor.general.globalCursorIgnoreList": ["...", "", false, null]}"#,
+            r#"{"cursor.general.globalCursorIgnoreList": []}"#,
+            r#"{"cursor.general.globalCursorIgnoreList": [false, null, 1, {}, []]}"#,
+            r#"{"cursor.general.globalCursorIgnoreList": null}"#,
+            r#"{}"#,
+        ] {
+            let imported =
+                VsCodeSettings::from_str(content, VsCodeSettingsSource::Cursor)?.settings_content();
+            assert_eq!(imported.project.all_languages.edit_predictions, None);
+            let mut unchanged = inherited.clone();
+            unchanged.merge_from(&imported.project.all_languages);
+            assert_eq!(unchanged.edit_predictions, inherited.edit_predictions);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1387,6 +1544,26 @@ mod tests {
     }
 
     #[test]
+    fn test_import_command_palette_history() {
+        for (content, expected) in [
+            (r#"{ "workbench.commandPalette.history": 0 }"#, Some(false)),
+            (r#"{ "workbench.commandPalette.history": 1 }"#, Some(true)),
+            (r#"{ "workbench.commandPalette.history": 50 }"#, Some(true)),
+            ("{}", None),
+        ] {
+            let settings = VsCodeSettings::from_str(content, VsCodeSettingsSource::VsCode)
+                .unwrap()
+                .settings_content();
+            assert_eq!(
+                settings
+                    .command_palette
+                    .and_then(|settings| settings.use_command_history),
+                expected,
+            );
+        }
+    }
+
+    #[test]
     fn test_import_reveal_if_open() {
         let settings = VsCodeSettings::from_str(
             r#"{ "workbench.editor.revealIfOpen": true }"#,
@@ -1396,46 +1573,6 @@ mod tests {
         .settings_content();
 
         assert_eq!(settings.workspace.reveal_if_open, Some(true));
-    }
-
-    #[test]
-    fn test_import_side_bar_on_the_right() {
-        let import = |json: &str| {
-            VsCodeSettings::from_str(json, VsCodeSettingsSource::VsCode)
-                .unwrap()
-                .settings_content()
-        };
-
-        let settings = import(r#"{ "workbench.sideBar.location": "right" }"#);
-        assert_eq!(
-            settings.activity_bar.and_then(|bar| bar.position),
-            Some(ActivityBarPosition::Right)
-        );
-        assert_eq!(
-            settings.project_panel.and_then(|panel| panel.dock),
-            Some(DockSide::Right)
-        );
-        assert_eq!(
-            settings.outline_panel.and_then(|panel| panel.dock),
-            Some(DockSide::Right)
-        );
-        assert_eq!(
-            settings.search_panel.and_then(|panel| panel.dock),
-            Some(DockSide::Right)
-        );
-        assert_eq!(
-            settings.git_panel.and_then(|panel| panel.dock),
-            Some(DockPosition::Right)
-        );
-        assert_eq!(
-            settings.debugger.and_then(|debugger| debugger.dock),
-            Some(DockPosition::Right)
-        );
-
-        let settings = import(r#"{ "workbench.sideBar.location": "left" }"#);
-        assert_eq!(settings.project_panel.and_then(|panel| panel.dock), None);
-        assert!(settings.search_panel.is_none());
-        assert!(settings.debugger.is_none());
     }
 
     #[test]
@@ -1483,5 +1620,40 @@ mod tests {
             imported_title(r#"{ "window.title": "${activeFolderShort} — literal" }"#),
             Some(" — literal".to_string())
         );
+    }
+
+    fn imported_soft_wrap_indent(content: &str) -> Option<SoftWrapIndent> {
+        VsCodeSettings::from_str(content, VsCodeSettingsSource::VsCode)
+            .unwrap()
+            .settings_content()
+            .project
+            .all_languages
+            .defaults
+            .soft_wrap_indent
+    }
+
+    #[test]
+    fn test_import_wrapping_indent() {
+        assert_eq!(
+            imported_soft_wrap_indent(r#"{ "editor.wrappingIndent": "none" }"#),
+            Some(SoftWrapIndent::None)
+        );
+        assert_eq!(
+            imported_soft_wrap_indent(r#"{ "editor.wrappingIndent": "same" }"#),
+            Some(SoftWrapIndent::Same)
+        );
+        assert_eq!(
+            imported_soft_wrap_indent(r#"{ "editor.wrappingIndent": "indent" }"#),
+            Some(SoftWrapIndent::ExtraOne)
+        );
+        assert_eq!(
+            imported_soft_wrap_indent(r#"{ "editor.wrappingIndent": "deepIndent" }"#),
+            Some(SoftWrapIndent::ExtraTwo)
+        );
+        assert_eq!(
+            imported_soft_wrap_indent(r#"{ "editor.wrappingIndent": "invalid" }"#),
+            None
+        );
+        assert_eq!(imported_soft_wrap_indent("{}"), None);
     }
 }

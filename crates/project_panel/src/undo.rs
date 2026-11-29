@@ -132,13 +132,12 @@
 
 use crate::{ProjectPanel, RemovalKind};
 use anyhow::{Context, Result, anyhow};
+use client::{ErrorCode, ErrorExt as _, RpcError};
 use fs::{TrashId, TrashRestoreError};
 use futures::channel::mpsc;
 use gpui::{
-    AppContext, AsyncApp, IntoElement, PromptButton, PromptLevel, SharedString, Styled, Task,
-    WeakEntity,
+    AppContext, AsyncApp, IntoElement, PromptLevel, SharedString, Styled, Task, WeakEntity,
 };
-use i18n::t;
 use markdown::{Markdown, MarkdownElement};
 use project::Project;
 use project::{ProjectPath, WorktreeId};
@@ -351,6 +350,7 @@ struct Inner {
 #[derive(Clone)]
 pub struct UndoManager {
     tx: mpsc::Sender<UndoMessage>,
+    is_via_collab: bool,
     can_undo: Arc<AtomicBool>,
     can_redo: Arc<AtomicBool>,
 }
@@ -359,6 +359,7 @@ impl UndoManager {
     pub fn new(
         workspace: WeakEntity<Workspace>,
         panel: WeakEntity<ProjectPanel>,
+        is_via_collab: bool,
         cx: &App,
     ) -> Self {
         let (tx, rx) = mpsc::channel(1024);
@@ -366,6 +367,7 @@ impl UndoManager {
 
         let this = Self {
             tx,
+            is_via_collab,
             can_undo: Arc::clone(&inner.can_undo),
             can_redo: Arc::clone(&inner.can_redo),
         };
@@ -390,6 +392,14 @@ impl UndoManager {
         // In a collab session, undoing or redoing can send `TrashProjectEntry`
         // or `RestoreProjectEntry`, for example, undoing a create or undoing a
         // trash.
+        // Since older hosts can't decode those messages, which would
+        // silently never complete, besides disabling the `Undo`/`Redo` actions
+        // for collab, we also avoid recording history here so there's nothing
+        // that could later trigger those messages.
+        if self.is_via_collab {
+            return Ok(());
+        }
+
         self.tx
             .try_send(UndoMessage::Changed(changes.into_iter().collect()))
             .context("Undo and redo task can not keep up")
@@ -404,6 +414,11 @@ impl UndoManager {
     pub fn can_redo(&self) -> bool {
         self.can_redo.load(Ordering::Relaxed)
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_is_via_collab(&mut self, is_via_collab: bool) {
+        self.is_via_collab = is_via_collab;
+    }
 }
 
 #[derive(Debug)]
@@ -414,18 +429,18 @@ enum UndoMessage {
 }
 
 impl UndoMessage {
-    fn error_title(&self) -> SharedString {
+    fn error_title(&self) -> &'static str {
         match self {
-            UndoMessage::Changed(_) => SharedString::new_static(
-                "this is a bug in the manage_undo_and_redo task please report",
-            ),
-            UndoMessage::Undo => t!("Undo Failed"),
-            UndoMessage::Redo => t!("Redo Failed"),
+            UndoMessage::Changed(_) => {
+                "this is a bug in the manage_undo_and_redo task please report"
+            }
+            UndoMessage::Undo => "Undo Failed",
+            UndoMessage::Redo => "Redo Failed",
         }
     }
 }
 
-fn project_path_display(
+pub(crate) fn project_path_display(
     project: &Project,
     project_path: &ProjectPath,
     path_style: PathStyle,
@@ -434,6 +449,18 @@ fn project_path_display(
     project
         .short_full_path_for_project_path(project_path, cx)
         .unwrap_or_else(|| project_path.path.display(path_style).to_string())
+}
+
+pub(crate) fn already_exists_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            io_err.kind() == std::io::ErrorKind::AlreadyExists
+        } else if let Some(rpc_error) = cause.downcast_ref::<RpcError>() {
+            rpc_error.error_code() == ErrorCode::AlreadyExists
+        } else {
+            false
+        }
+    })
 }
 
 impl Inner {
@@ -634,7 +661,11 @@ impl Inner {
         // and moving files and directories, we'll assume that, if both paths
         // share the parent folder, then it was a simple rename, otherwise it
         // was a move.
-        let is_rename = from.path.parent() == to.path.parent();
+        let operation = if from.path.parent() == to.path.parent() {
+            "rename"
+        } else {
+            "move"
+        };
 
         let res: Result<Task<Result<CreatedEntry>>> = workspace.update(cx, |workspace, cx| {
             workspace.project().update(cx, |project, cx| {
@@ -642,17 +673,7 @@ impl Inner {
                     .entry_for_path(from, cx)
                     .map(|entry| entry.id)
                     .with_context(|| {
-                        if is_rename {
-                            t!(
-                                "Failed to rename `{name}`. It no longer exists.",
-                                name = from_name
-                            )
-                        } else {
-                            t!(
-                                "Failed to move `{name}`. It no longer exists.",
-                                name = from_name
-                            )
-                        }
+                        format!("Failed to {operation} `{from_name}`. It no longer exists.")
                     })?;
 
                 Ok(project.rename_entry(entry_id, to.clone(), cx))
@@ -660,30 +681,10 @@ impl Inner {
         });
 
         res?.await.map_err(|err| {
-            // It is possible for `RealFs::rename` to return an error other than
-            // `io::Error` when the file already exists, hence why we're also
-            // checking if the error contains the "already exists" string.
-            let already_exists = err.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::AlreadyExists)
-            }) || format!("{err:#}").contains("already exists");
-
-            if already_exists {
-                let message = if is_rename {
-                    t!(
-                        "Failed to rename `{from}` to `{to}`. A file or folder already exists there.",
-                        from = from_name,
-                        to = to_name
-                    )
-                } else {
-                    t!(
-                        "Failed to move `{from}` to `{to}`. A file or folder already exists there.",
-                        from = from_name,
-                        to = to_name
-                    )
-                };
-                anyhow!(message)
+            if already_exists_error(&err) {
+                anyhow!(
+                    "Failed to {operation} `{from_name}` to `{to_name}`. A file or folder already exists there."
+                )
             } else {
                 err
             }
@@ -850,7 +851,7 @@ impl Inner {
                     project_path_display(project, &project_path, path_style, cx)
                 }))
             })
-            .unwrap_or_else(|| t!("item").to_string());
+            .unwrap_or_else(|| "item".to_string());
 
         workspace
             .update(cx, |workspace, cx| {
@@ -860,14 +861,10 @@ impl Inner {
             })
             .await
             .map_err(|err| match err.downcast_ref::<TrashRestoreError>() {
-                Some(TrashRestoreError::Collision { .. }) => anyhow!(t!(
-                    "Failed to restore `{name}`. Something already exists at its original location.",
-                    name = name
-                )),
-                _ => anyhow!(t!(
-                    "Failed to restore `{name}`. It may have been permanently deleted.",
-                    name = name
-                )),
+                Some(TrashRestoreError::Collision { .. }) => anyhow!(
+                    "Failed to restore `{name}`. Something already exists at its original location."
+                ),
+                _ => anyhow!("Failed to restore `{name}`. It may have been permanently deleted."),
             })
     }
 
@@ -998,11 +995,8 @@ impl Inner {
                 window.prompt(
                     PromptLevel::Info,
                     &prompt.message,
-                    Some(&prompt.detail),
-                    &[
-                        PromptButton::new(prompt.confirmation_label),
-                        PromptButton::cancel(t!("Cancel")),
-                    ],
+                    prompt.detail,
+                    &[prompt.confirmation_label, "Cancel"],
                     cx,
                 )
             })?

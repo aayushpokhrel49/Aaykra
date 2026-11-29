@@ -97,8 +97,6 @@ actions!(
         TrashUntrackedFiles,
         /// Undoes the last commit, keeping changes in the working directory.
         Uncommit,
-        /// Aborts the merge or cherry-pick that stopped on conflicts.
-        AbortMerge,
         /// Pushes commits to the remote repository.
         Push,
         /// Pushes commits to a specific remote branch.
@@ -107,8 +105,6 @@ actions!(
         ForcePush,
         /// Pulls changes from the remote repository.
         Pull,
-        /// Pulls changes from a specific remote branch.
-        PullFrom,
         /// Pulls changes from the remote repository with rebase.
         PullRebase,
         /// Fetches changes from the remote repository.
@@ -130,7 +126,9 @@ actions!(
         /// Toggles whether the commit message editor fills all the available
         /// vertical space within the git panel.
         ToggleFillCommitEditor,
-        /// Writes a commit message for your changes with an agent.
+        /// Toggles whether the commit message editor is shown in the git panel.
+        ToggleCommitEditor,
+        /// Generates a commit message using AI.
         GenerateCommitMessage,
         /// Initializes a new git repository.
         Init,
@@ -147,8 +145,8 @@ actions!(
         AddToGitInfoExclude,
         /// Copies the current branch name to the clipboard.
         CopyBranchName,
-        /// Re-reads the git status of every repository in the project.
-        Refresh,
+        /// Creates a tag at HEAD.
+        CreateTagAtHead,
     ]
 );
 
@@ -162,6 +160,11 @@ pub struct RenameBranch {
     /// Default: the current branch.
     #[serde(default)]
     pub branch: Option<String>,
+}
+
+/// Trim. Then replace ` `  with `-`.
+pub fn normalize_branch_name(query: &str) -> String {
+    query.trim().replace(' ', "-")
 }
 
 /// Restores a file to its last committed state, discarding local changes.
@@ -181,9 +184,6 @@ const SHA256_BYTE_LENGTH: usize = 32;
 const SHA1_HEX_LENGTH: usize = SHA1_BYTE_LENGTH * 2;
 const SHA256_HEX_LENGTH: usize = SHA256_BYTE_LENGTH * 2;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-const SHA1_EMPTY_TREE_ID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-const SHA256_EMPTY_TREE_ID: &str =
-    "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub struct Oid {
@@ -249,13 +249,6 @@ impl Oid {
 
     pub fn is_zero(&self) -> bool {
         self.as_bytes().iter().all(|byte| *byte == 0)
-    }
-
-    pub fn empty_tree_id(&self) -> &'static str {
-        match self.format {
-            OidFormat::Sha1 => SHA1_EMPTY_TREE_ID,
-            OidFormat::Sha256 => SHA256_EMPTY_TREE_ID,
-        }
     }
 
     /// Returns this [`Oid`] as a short SHA.
@@ -387,6 +380,13 @@ impl From<Oid> for usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_normalize_branch_name() {
+        assert_eq!(normalize_branch_name(" branch-name "), "branch-name");
+        assert_eq!(normalize_branch_name("branch name"), "branch-name");
+        assert_eq!(normalize_branch_name("  branch  name  "), "branch--name");
+    }
 
     #[test]
     fn parses_short_sha1_oid_by_padding_trailing_nibbles() {

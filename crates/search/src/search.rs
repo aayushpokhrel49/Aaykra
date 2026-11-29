@@ -3,31 +3,30 @@ pub use buffer_search::BufferSearchBar;
 pub use editor::HighlightKey;
 use editor::SearchSettings;
 use gpui::{Action, App, ClickEvent, Entity, FocusHandle, IntoElement, actions};
-use i18n::{n, t};
 use project::search::SearchQuery;
 pub use project_search::ProjectSearchView;
 use ui::{IconButtonShape, Tooltip, prelude::*};
 use util::paths::PathMatcher;
 use workspace::notifications::NotificationId;
 use workspace::{Toast, Workspace};
-pub use aaykra_actions::search::{
+pub use zed_actions::search::{
     FocusSearch, SelectNextMatch, SelectPreviousMatch, ToggleCaseSensitive, ToggleIncludeIgnored,
 };
 
+pub use search_status_button::SEARCH_ICON;
+
 use crate::project_search::ProjectSearchBar;
-use crate::search_panel::SearchPanel;
 
 pub mod buffer_search;
 pub mod project_search;
 pub(crate) mod search_bar;
-pub mod search_panel;
+pub mod search_status_button;
 pub mod text_finder;
 
 pub fn init(cx: &mut App) {
     menu::init();
     buffer_search::init(cx);
     project_search::init(cx);
-    search_panel::init(cx);
     text_finder::init(cx);
 }
 
@@ -82,14 +81,27 @@ pub enum SearchOption {
     Backwards,
 }
 
-const REPLACE_PLACEHOLDER: &str = n!("Replace in project…");
-const INCLUDE_PLACEHOLDER: &str = n!("Include: e.g. src/**/*.rs");
-const EXCLUDE_PLACEHOLDER: &str = n!("Exclude: e.g. vendor/*, *.lock");
+const REPLACE_PLACEHOLDER: &str = "Replace in project…";
+const INCLUDE_PLACEHOLDER: &str = "Include: e.g. src/**/*.rs";
+const EXCLUDE_PLACEHOLDER: &str = "Exclude: e.g. vendor/*, *.lock";
 
 pub enum SearchSource<'a, 'b> {
+    /// Dispatches the toggle action from the button's focus handle. Only use this when the
+    /// action handlers are on that focus handle's dispatch path, as workspace-level handlers
+    /// resolve the active pane before a click in another pane has activated it.
     Buffer,
+    BufferSearchBar(&'a Context<'b, BufferSearchBar>),
     Project(&'a Context<'b, ProjectSearchBar>),
-    Panel(&'a Context<'b, SearchPanel>),
+}
+
+impl SearchSource<'_, '_> {
+    pub fn discriminant(&self) -> u32 {
+        match self {
+            SearchSource::Buffer => 0,
+            SearchSource::BufferSearchBar(_) => 1,
+            SearchSource::Project(_) => 2,
+        }
+    }
 }
 
 impl SearchOption {
@@ -99,12 +111,12 @@ impl SearchOption {
 
     pub fn label(&self) -> &'static str {
         match self {
-            SearchOption::WholeWord => n!("Match Whole Words"),
-            SearchOption::CaseSensitive => n!("Match Case Sensitivity"),
-            SearchOption::IncludeIgnored => n!("Also search files ignored by configuration"),
-            SearchOption::Regex => n!("Use Regular Expressions"),
-            SearchOption::OneMatchPerLine => n!("One Match Per Line"),
-            SearchOption::Backwards => n!("Search Backwards"),
+            SearchOption::WholeWord => "Match Whole Words",
+            SearchOption::CaseSensitive => "Match Case Sensitivity",
+            SearchOption::IncludeIgnored => "Also search files ignored by configuration",
+            SearchOption::Regex => "Use Regular Expressions",
+            SearchOption::OneMatchPerLine => "One Match Per Line",
+            SearchOption::Backwards => "Search Backwards",
         }
     }
 
@@ -137,38 +149,37 @@ impl SearchOption {
         let action = self.to_toggle_action();
         let label = self.label();
 
-        IconButton::new(
-            (label, matches!(search_source, SearchSource::Buffer) as u32),
-            self.icon(),
-        )
-        .map(|button| match search_source {
-            SearchSource::Buffer => {
-                let focus_handle = focus_handle.clone();
-                button.on_click(move |_: &ClickEvent, window, cx| {
-                    if !focus_handle.is_focused(window) {
-                        window.focus(&focus_handle, cx);
-                    }
-                    window.dispatch_action(action.boxed_clone(), cx);
-                })
-            }
-            SearchSource::Project(cx) => {
-                let options = self.as_options();
-                button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.toggle_search_option(options, window, cx);
-                }))
-            }
-            SearchSource::Panel(cx) => {
-                let options = self.as_options();
-                button.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.toggle_search_option(options, cx);
-                }))
-            }
-        })
-        .shape(IconButtonShape::Square)
-        .toggle_state(active.contains(self.as_options()))
-        .tooltip(move |_window, cx| {
-            Tooltip::for_action_in(i18n::translate(label), action, &focus_handle, cx)
-        })
+        IconButton::new((label, search_source.discriminant()), self.icon())
+            .map(|button| match search_source {
+                SearchSource::Buffer => {
+                    let focus_handle = focus_handle.clone();
+                    button.on_click(move |_: &ClickEvent, window, cx| {
+                        if !focus_handle.is_focused(window) {
+                            window.focus(&focus_handle, cx);
+                        }
+                        window.dispatch_action(action.boxed_clone(), cx);
+                    })
+                }
+                SearchSource::BufferSearchBar(cx) => {
+                    let focus_handle = focus_handle.clone();
+                    let options = self.as_options();
+                    button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if !focus_handle.is_focused(window) {
+                            window.focus(&focus_handle, cx);
+                        }
+                        this.toggle_search_option(options, window, cx);
+                    }))
+                }
+                SearchSource::Project(cx) => {
+                    let options = self.as_options();
+                    button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.toggle_search_option(options, window, cx);
+                    }))
+                }
+            })
+            .shape(IconButtonShape::Square)
+            .toggle_state(active.contains(self.as_options()))
+            .tooltip(move |_window, cx| Tooltip::for_action_in(label, action, &focus_handle, cx))
     }
 }
 
@@ -243,7 +254,7 @@ pub(crate) fn show_no_more_matches(window: &mut Window, cx: &mut App) {
         };
         workspace.update(cx, |workspace, cx| {
             workspace.show_toast(
-                Toast::new(notification_id.clone(), t!("No more matches").to_string()).autohide(),
+                Toast::new(notification_id.clone(), "No more matches").autohide(),
                 cx,
             );
         })

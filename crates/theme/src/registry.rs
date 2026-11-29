@@ -1,5 +1,8 @@
 use std::sync::Arc;
-use std::{fmt::Debug, path::Path};
+use std::{
+    fmt::Debug,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Result;
 use collections::HashMap;
@@ -8,12 +11,9 @@ use parking_lot::RwLock;
 use thiserror::Error;
 
 use crate::{
-    Appearance, AppearanceContent, BUNDLED_ICON_THEME_NAMES, ChevronIcons, DEFAULT_ICON_THEME_NAME,
-    DirectoryIcons, IconDefinition, IconTheme, IconThemeFamilyContent, Theme, ThemeFamily,
-    default_icon_theme,
+    Appearance, AppearanceContent, ChevronIcons, DEFAULT_ICON_THEME_NAME, DirectoryIcons,
+    IconDefinition, IconTheme, Theme, ThemeFamily, default_icon_theme, deserialize_icon_theme,
 };
-
-const BUNDLED_ICON_THEME_PATHS: &[&str] = &["icon_themes/symbols/icon_theme.json"];
 
 /// The metadata for a theme.
 #[derive(Debug, Clone)]
@@ -61,8 +61,8 @@ impl Global for GlobalThemeRegistry {}
 
 struct ThemeRegistryState {
     themes: HashMap<SharedString, Arc<Theme>>,
-    bundled_themes: HashMap<SharedString, Arc<Theme>>,
     icon_themes: HashMap<SharedString, Arc<IconTheme>>,
+    loaded_icon_theme: Option<LoadedIconTheme>,
     /// Whether the extensions have been loaded yet.
     extensions_loaded: bool,
 }
@@ -71,6 +71,12 @@ struct ThemeRegistryState {
 pub struct ThemeRegistry {
     state: RwLock<ThemeRegistryState>,
     assets: Box<dyn AssetSource>,
+}
+
+struct LoadedIconTheme {
+    path: PathBuf,
+    icons_root_dir: PathBuf,
+    contents: Vec<u8>,
 }
 
 impl ThemeRegistry {
@@ -106,8 +112,8 @@ impl ThemeRegistry {
         let registry = Self {
             state: RwLock::new(ThemeRegistryState {
                 themes: HashMap::default(),
-                bundled_themes: HashMap::default(),
                 icon_themes: HashMap::default(),
+                loaded_icon_theme: None,
                 extensions_loaded: false,
             }),
             assets,
@@ -115,7 +121,7 @@ impl ThemeRegistry {
 
         // We're loading the Zed default theme, as we need a theme to be loaded
         // for tests.
-        registry.insert_bundled_theme_families([crate::fallback_themes::zed_default_themes()]);
+        registry.insert_theme_families([crate::fallback_themes::zed_default_themes()]);
 
         let default_icon_theme = crate::default_icon_theme();
         registry
@@ -123,22 +129,8 @@ impl ThemeRegistry {
             .write()
             .icon_themes
             .insert(default_icon_theme.name.clone(), default_icon_theme);
-        if let Err(error) = registry.load_bundled_icon_themes() {
-            log::error!("failed to load bundled icon themes: {error:#}");
-        }
 
         registry
-    }
-
-    fn load_bundled_icon_themes(&self) -> Result<()> {
-        for path in BUNDLED_ICON_THEME_PATHS {
-            let Some(bytes) = self.assets.load(path)? else {
-                continue;
-            };
-            let family: IconThemeFamilyContent = serde_json::from_slice(&bytes)?;
-            self.load_icon_theme(family, Path::new(""))?;
-        }
-        Ok(())
     }
 
     /// Returns whether the extensions have been loaded.
@@ -148,24 +140,15 @@ impl ThemeRegistry {
 
     /// Sets the flag indicating that the extensions have loaded.
     pub fn set_extensions_loaded(&self) {
-        self.state.write().extensions_loaded = true;
+        let mut state = self.state.write();
+        state.extensions_loaded = true;
+        state.loaded_icon_theme = None;
     }
 
     /// Inserts the given theme families into the registry.
     pub fn insert_theme_families(&self, families: impl IntoIterator<Item = ThemeFamily>) {
         for family in families.into_iter() {
             self.insert_themes(family.themes);
-        }
-    }
-
-    /// Inserts theme families that ship with Aaykra. Removing a user or extension theme with the same
-    /// name restores the bundled one.
-    pub fn insert_bundled_theme_families(&self, families: impl IntoIterator<Item = ThemeFamily>) {
-        let mut state = self.state.write();
-        for theme in families.into_iter().flat_map(|family| family.themes) {
-            let theme = Arc::new(theme);
-            state.themes.insert(theme.name.clone(), theme.clone());
-            state.bundled_themes.insert(theme.name.clone(), theme);
         }
     }
 
@@ -179,6 +162,7 @@ impl ThemeRegistry {
     #[cfg(any(test, feature = "test-support"))]
     pub fn register_test_icon_themes(&self, icon_themes: impl IntoIterator<Item = IconTheme>) {
         let mut state = self.state.write();
+        state.loaded_icon_theme = None;
         for icon_theme in icon_themes {
             state
                 .icon_themes
@@ -196,28 +180,10 @@ impl ThemeRegistry {
 
     /// Removes the themes with the given names from the registry.
     pub fn remove_user_themes(&self, themes_to_remove: &[SharedString]) {
-        let mut state = self.state.write();
-        let state = &mut *state;
-        for name in themes_to_remove {
-            match state.bundled_themes.get(name) {
-                Some(bundled_theme) => {
-                    state.themes.insert(name.clone(), bundled_theme.clone());
-                }
-                None => {
-                    state.themes.remove(name);
-                }
-            }
-        }
-    }
-
-    /// Returns the bundled default dark theme, which is always available.
-    pub fn fallback_theme(&self) -> Arc<Theme> {
         self.state
-            .read()
-            .bundled_themes
-            .get(crate::DEFAULT_DARK_THEME)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(crate::fallback_themes::zed_default_dark()))
+            .write()
+            .themes
+            .retain(|name, _| !themes_to_remove.contains(name))
     }
 
     /// Removes all themes from the registry.
@@ -285,17 +251,13 @@ impl ThemeRegistry {
 
     /// Removes the icon themes with the given names from the registry.
     pub fn remove_icon_themes(&self, icon_themes_to_remove: &[SharedString]) {
-        self.state
-            .write()
-            .icon_themes
-            .retain(|name, _| !icon_themes_to_remove.contains(name));
-        if icon_themes_to_remove
-            .iter()
-            .any(|name| BUNDLED_ICON_THEME_NAMES.contains(&name.as_ref()))
-            && let Err(error) = self.load_bundled_icon_themes()
-        {
-            log::error!("failed to reload bundled icon themes: {error:#}");
+        let mut state = self.state.write();
+        if !icon_themes_to_remove.is_empty() {
+            state.loaded_icon_theme = None;
         }
+        state
+            .icon_themes
+            .retain(|name, _| !icon_themes_to_remove.contains(name))
     }
 
     /// Loads the icon theme from the icon theme family and adds it to the registry.
@@ -304,9 +266,25 @@ impl ThemeRegistry {
     /// the relative paths to icons in the theme should be resolved against.
     pub fn load_icon_theme(
         &self,
-        icon_theme_family: IconThemeFamilyContent,
+        path: &Path,
         icons_root_dir: &Path,
+        contents: Vec<u8>,
     ) -> Result<()> {
+        if self
+            .state
+            .read()
+            .loaded_icon_theme
+            .as_ref()
+            .is_some_and(|loaded| {
+                loaded.path == path
+                    && loaded.icons_root_dir == icons_root_dir
+                    && loaded.contents == contents
+            })
+        {
+            return Ok(());
+        }
+
+        let icon_theme_family = deserialize_icon_theme(&contents)?;
         let resolve_icon_path = |path: SharedString| {
             icons_root_dir
                 .join(path.as_ref())
@@ -374,6 +352,11 @@ impl ThemeRegistry {
                 .icon_themes
                 .insert(icon_theme.name.clone(), Arc::new(icon_theme));
         }
+        state.loaded_icon_theme = (!state.extensions_loaded).then(|| LoadedIconTheme {
+            path: path.to_path_buf(),
+            icons_root_dir: icons_root_dir.to_path_buf(),
+            contents,
+        });
 
         Ok(())
     }
@@ -382,64 +365,5 @@ impl ThemeRegistry {
 impl Default for ThemeRegistry {
     fn default() -> Self {
         Self::new(Box::new(()))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn removing_an_extension_theme_restores_the_bundled_theme_with_that_name() {
-        let registry = ThemeRegistry::new(Box::new(()));
-        let bundled_id = registry.get(crate::DEFAULT_DARK_THEME).unwrap().id.clone();
-
-        let mut extension_theme = crate::fallback_themes::zed_default_dark();
-        extension_theme.id = "extension".to_string();
-        let mut other_extension_theme = crate::fallback_themes::zed_default_dark();
-        other_extension_theme.id = "other".to_string();
-        other_extension_theme.name = "Extension Only".into();
-        registry.insert_themes([extension_theme, other_extension_theme]);
-        assert_eq!(
-            registry.get(crate::DEFAULT_DARK_THEME).unwrap().id,
-            "extension"
-        );
-
-        registry.remove_user_themes(&[crate::DEFAULT_DARK_THEME.into(), "Extension Only".into()]);
-        assert_eq!(
-            registry.get(crate::DEFAULT_DARK_THEME).unwrap().id,
-            bundled_id
-        );
-        assert!(registry.get("Extension Only").is_err());
-        assert_eq!(registry.fallback_theme().id, bundled_id);
-    }
-
-    #[test]
-    fn bundled_icon_themes_reference_existing_assets() {
-        let registry = ThemeRegistry::new(Box::new(assets::Assets));
-        for name in BUNDLED_ICON_THEME_NAMES {
-            let icon_theme = registry.get_icon_theme(name).unwrap();
-            assert_icon_paths_exist(&registry, &icon_theme);
-        }
-    }
-
-    fn assert_icon_paths_exist(registry: &ThemeRegistry, icon_theme: &IconTheme) {
-        let mut paths = Vec::new();
-        paths.extend(icon_theme.directory_icons.collapsed.clone());
-        paths.extend(icon_theme.directory_icons.expanded.clone());
-        paths.extend(icon_theme.chevron_icons.collapsed.clone());
-        paths.extend(icon_theme.chevron_icons.expanded.clone());
-        for icons in icon_theme.named_directory_icons.values() {
-            paths.extend(icons.collapsed.clone());
-            paths.extend(icons.expanded.clone());
-        }
-        paths.extend(icon_theme.file_icons.values().map(|icon| icon.path.clone()));
-
-        for path in paths {
-            assert!(
-                registry.assets().load(&path).unwrap().is_some(),
-                "missing icon asset {path}"
-            );
-        }
     }
 }

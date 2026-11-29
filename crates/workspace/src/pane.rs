@@ -1,12 +1,13 @@
 use crate::{
-    CloseWindow, NewFile, OpenInTerminal, OpenOptions, OpenTerminal, OpenVisible, SplitDirection,
-    ToggleZoom, Workspace, WorkspaceItemBuilder, ZoomIn, ZoomOut,
+    CloseWindow, NewCenterTerminal, NewFile, NewTerminal, OpenInTerminal, OpenOptions,
+    OpenTerminal, OpenVisible, SplitDirection, ToggleFileFinder, ToggleProjectSymbols, ToggleZoom,
+    Workspace, WorkspaceItemBuilder, ZoomIn, ZoomOut,
     focus_follows_mouse::FocusFollowsMouse as _,
     invalid_item_view::InvalidItemView,
     item::{
-        ActivateOnClose, CloseConfirmation, ClosePosition, Item, ItemBufferKind, ItemHandle,
-        ItemSettings, PreviewTabsSettings, ProjectItemKind, SaveOptions, ShowCloseButton,
-        ShowDiagnostics, TabContentParams, TabTooltipContent, WeakItemHandle,
+        ActivateOnClose, ClosePosition, Item, ItemBufferKind, ItemHandle, ItemSettings,
+        PreviewTabsSettings, ProjectItemKind, SaveOptions, ShowCloseButton, ShowDiagnostics,
+        TabContentParams, TabTooltipContent, WeakItemHandle,
     },
     move_item,
     notifications::NotifyResultExt,
@@ -20,11 +21,10 @@ use git::{CopyFilePermalink, OpenFilePermalink};
 use gpui::{
     Action, Anchor, AnyElement, App, AsyncWindowContext, ClickEvent, ClipboardItem, Context, Div,
     DragMoveEvent, Entity, EntityId, EventEmitter, ExternalPaths, FocusHandle, FocusOutEvent,
-    Focusable, KeyContext, MouseButton, NavigationDirection, Pixels, Point, PromptButton,
-    PromptLevel, Render, ScrollHandle, Subscription, Task, TaskExt, WeakEntity, WeakFocusHandle,
-    Window, actions, anchored, deferred, prelude::*,
+    Focusable, KeyContext, MouseButton, NavigationDirection, Pixels, Point, PromptLevel, Render,
+    ScrollHandle, Subscription, Task, TaskExt, WeakEntity, WeakFocusHandle, Window, actions,
+    anchored, deferred, prelude::*,
 };
-use i18n::{t, tc};
 use itertools::Itertools;
 use language::{Capability, DiagnosticSeverity};
 use parking_lot::Mutex;
@@ -47,7 +47,7 @@ use std::{
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, ContextMenuEntry, ContextMenuItem, DecoratedIcon, IconButtonShape, IconDecoration,
-    IconDecorationKind, Indicator, PopoverMenu, PopoverMenuHandle, Tab, TabBar,
+    IconDecorationKind, Indicator, PopoverMenu, PopoverMenuHandle, Tab, TabBar, TabPosition,
     Tooltip, prelude::*, right_click_menu,
 };
 use util::{
@@ -429,8 +429,6 @@ pub struct Pane {
         ) -> (Option<AnyElement>, Option<AnyElement>),
     >,
     render_tab_bar: Rc<dyn Fn(&mut Pane, &mut Window, &mut Context<Pane>) -> AnyElement>,
-    render_trailing_tab_button:
-        Rc<dyn Fn(&mut Pane, &mut Window, &mut Context<Pane>) -> Option<AnyElement>>,
     show_tab_bar_buttons: bool,
     max_tabs: Option<NonZeroUsize>,
     use_max_tabs: bool,
@@ -610,7 +608,6 @@ impl Pane {
             should_display_welcome_page: false,
             render_tab_bar_buttons: Rc::new(default_render_tab_bar_buttons),
             render_tab_bar: Rc::new(Self::render_tab_bar),
-            render_trailing_tab_button: Rc::new(default_render_trailing_tab_button),
             show_tab_bar_buttons: TabBarSettings::get_global(cx).show_tab_bar_buttons,
             display_nav_history_buttons: Some(
                 TabBarSettings::get_global(cx).show_nav_history_buttons,
@@ -700,11 +697,9 @@ impl Pane {
 
                 // Pane was focused directly. We need to either focus a view inside the active item,
                 // or focus the active item itself
-                // Restoring a handle that is no longer drawn loses focus again, bouncing back here every frame.
                 if let Some(weak_last_focus_handle) =
                     self.last_focus_handle_by_item.get(&active_item.item_id())
                     && let Some(focus_handle) = weak_last_focus_handle.upgrade()
-                    && self.focus_handle.contains(&focus_handle, window)
                 {
                     focus_handle.focus(window, cx);
                     return;
@@ -888,14 +883,6 @@ impl Pane {
             ) -> (Option<AnyElement>, Option<AnyElement>),
     {
         self.render_tab_bar_buttons = Rc::new(render);
-        cx.notify();
-    }
-
-    pub fn set_render_trailing_tab_button<F>(&mut self, cx: &mut Context<Self>, render: F)
-    where
-        F: 'static + Fn(&mut Pane, &mut Window, &mut Context<Pane>) -> Option<AnyElement>,
-    {
-        self.render_trailing_tab_button = Rc::new(render);
         cx.notify();
     }
 
@@ -1138,6 +1125,10 @@ impl Pane {
                 pane.set_preview_item_id(Some(new_item_id), cx);
             }
 
+            if let Some(text) = new_item.telemetry_event_text(cx) {
+                telemetry::event!(text);
+            }
+
             pane.add_item_inner(
                 new_item,
                 true,
@@ -1176,6 +1167,8 @@ impl Pane {
                 {
                     if already_open_view.is_none()
                         && existing_error_view.read(cx).error == invalid_buffer_view.read(cx).error
+                        && existing_error_view.read(cx).active_project_path(cx)
+                            == invalid_buffer_view.read(cx).active_project_path(cx)
                     {
                         already_open_view = Some(existing_error_view);
                     } else {
@@ -1248,6 +1241,8 @@ impl Pane {
             .iter()
             .any(|existing_item| existing_item.item_id() == item.item_id());
 
+        let mut replaces_existing_item_in_pane = false;
+
         if !item_already_exists {
             self.close_items_on_item_open(window, cx);
         }
@@ -1314,7 +1309,7 @@ impl Pane {
                 if existing_item_is_active && destination_index.is_none() {
                     insertion_index = existing_item_index;
                 } else {
-                    self.items.remove(existing_item_index);
+                    let removed_item = self.items.remove(existing_item_index);
                     if existing_item_index < self.active_item_index {
                         self.active_item_index -= 1;
                     }
@@ -1326,6 +1321,10 @@ impl Pane {
                         self.active_item_index = insertion_index;
                     } else if insertion_index <= self.active_item_index {
                         self.active_item_index += 1;
+                    }
+
+                    if removed_item.item_id() != item.item_id() {
+                        replaces_existing_item_in_pane = true;
                     }
                 }
 
@@ -1350,7 +1349,11 @@ impl Pane {
             }
         }
 
-        cx.emit(Event::AddItem { item });
+        // only new adds or replaced items should be treated as "added". treating existing items as "added" would cause listeners
+        // like markdown auto preview to treat a pane move as a new item / fresh open.
+        if existing_item_index.is_none() || replaces_existing_item_in_pane {
+            cx.emit(Event::AddItem { item: item.clone() });
+        }
     }
 
     pub fn add_item(
@@ -1362,6 +1365,10 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(text) = item.telemetry_event_text(cx) {
+            telemetry::event!(text);
+        }
+
         self.add_item_inner(
             item,
             activate_pane,
@@ -1889,14 +1896,6 @@ impl Pane {
                 continue;
             }
 
-            if self
-                .items
-                .get(index)
-                .is_some_and(|item| item.confirm_close(cx).is_some())
-            {
-                continue;
-            }
-
             index_list.push(index);
             items_len -= 1;
         }
@@ -1908,27 +1907,6 @@ impl Pane {
             .iter()
             .rev()
             .for_each(|&index| self._remove_item(index, false, false, None, window, cx));
-    }
-
-    /// Shows an item's [`CloseConfirmation`] and resolves to whether the user
-    /// chose to close it anyway. Cancel is the first button so that Return
-    /// (the platform default) never terminates anything.
-    pub fn prompt_close_confirmation(
-        confirmation: &CloseConfirmation,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Task<bool> {
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &confirmation.message,
-            None,
-            &[
-                PromptButton::new(confirmation.confirm_button.clone()),
-                PromptButton::cancel(t!("Cancel")),
-            ],
-            cx,
-        );
-        cx.spawn(async move |_| matches!(answer.await, Ok(0)))
     }
 
     // Usually when you close an item that has unsaved changes, we prompt you to
@@ -1971,14 +1949,14 @@ impl Pane {
                 let filename = project_item
                     .project_path(cx)
                     .and_then(|path| path.path.file_name().map(ToOwned::to_owned));
-                file_names.insert(filename.unwrap_or_else(|| t!("untitled").to_string()));
+                file_names.insert(filename.unwrap_or("untitled".to_string()));
             });
         }
         if file_names.len() > 6 {
             format!(
-                "{}\n{}",
+                "{}\n.. and {} more",
                 file_names.iter().take(5).join("\n"),
-                t!(".. and {count} more", count = file_names.len() - 5)
+                file_names.len() - 5
             )
         } else {
             file_names.into_iter().join("\n")
@@ -2032,13 +2010,9 @@ impl Pane {
                     let detail = Self::file_names_for_prompt(&mut dirty_items.iter(), cx);
                     window.prompt(
                         PromptLevel::Warning,
-                        &t!("Do you want to save changes to the following files?"),
+                        "Do you want to save changes to the following files?",
                         Some(&detail),
-                        &[
-                            PromptButton::new(t!("Save all")),
-                            PromptButton::new(t!("Discard all")),
-                            PromptButton::cancel(t!("Cancel")),
-                        ],
+                        &["Save all", "Discard all", "Cancel"],
                         cx,
                     )
                 })?;
@@ -2051,27 +2025,6 @@ impl Pane {
             }
 
             for item_to_close in items_to_close {
-                let confirmation = cx.update(|_window, cx| item_to_close.confirm_close(cx))?;
-                if let Some(confirmation) = confirmation {
-                    let confirmed = pane.update_in(cx, |pane, window, cx| {
-                        if let Some(ix) = pane.index_for_item(item_to_close.as_ref()) {
-                            pane.activate_item(ix, true, true, window, cx);
-                        }
-                        Self::prompt_close_confirmation(&confirmation, window, cx)
-                    })?;
-                    if !confirmed.await {
-                        return Ok(());
-                    }
-                    // The item may have closed itself while the prompt was open,
-                    // e.g. a terminal whose shell exited.
-                    let still_open = pane.update(cx, |pane, _| {
-                        pane.index_for_item(item_to_close.as_ref()).is_some()
-                    })?;
-                    if !still_open {
-                        continue;
-                    }
-                }
-
                 let mut should_close = true;
                 let mut should_save = true;
                 if save_intent == SaveIntent::Close {
@@ -2108,12 +2061,9 @@ impl Pane {
                                 );
                                 window.prompt(
                                     PromptLevel::Warning,
-                                    &t!("Unable to save file: {error}", error = err),
+                                    &format!("Unable to save file: {err}"),
                                     Some(&detail),
-                                    &[
-                                        PromptButton::new(t!("Close Without Saving")),
-                                        PromptButton::cancel(t!("Cancel")),
-                                    ],
+                                    &["Close Without Saving", "Cancel"],
                                     cx,
                                 )
                             })?;
@@ -2312,6 +2262,10 @@ impl Pane {
         save_intent: SaveIntent,
         cx: &mut AsyncWindowContext,
     ) -> Result<bool> {
+        const CONFLICT_MESSAGE: &str = "This file has changed on disk since you started editing it. Do you want to overwrite it?";
+
+        const DELETED_MESSAGE: &str = "This file has been deleted on disk since you started editing it. Do you want to recreate it?";
+
         let path_style = project.read_with(cx, |project, cx| project.path_style(cx));
         if save_intent == SaveIntent::Skip {
             let is_saveable_singleton = cx.update(|_window, cx| {
@@ -2381,15 +2335,9 @@ impl Pane {
                     pane.activate_item(item_ix, true, true, window, cx);
                     window.prompt(
                         PromptLevel::Warning,
-                        &t!(
-                            "This file has been deleted on disk since you started editing it. Do you want to recreate it?"
-                        ),
+                        DELETED_MESSAGE,
                         None,
-                        &[
-                            PromptButton::new(t!("Save")),
-                            PromptButton::new(t!("Close")),
-                            PromptButton::cancel(t!("Cancel")),
-                        ],
+                        &["Save", "Close", "Cancel"],
                         cx,
                     )
                 })?;
@@ -2422,15 +2370,9 @@ impl Pane {
                     pane.activate_item(item_ix, true, true, window, cx);
                     window.prompt(
                         PromptLevel::Warning,
-                        &t!(
-                            "This file has changed on disk since you started editing it. Do you want to overwrite it?"
-                        ),
+                        CONFLICT_MESSAGE,
                         None,
-                        &[
-                            PromptButton::new(t!("Overwrite")),
-                            PromptButton::new(t!("Discard Edits")),
-                            PromptButton::cancel(t!("Cancel")),
-                        ],
+                        &["Overwrite", "Discard Edits", "Cancel"],
                         cx,
                     )
                 })?;
@@ -2473,11 +2415,7 @@ impl Pane {
                                 PromptLevel::Warning,
                                 &prompt,
                                 None,
-                                &[
-                                    PromptButton::new(t!("Save")),
-                                    PromptButton::new(t!("Don't Save")),
-                                    PromptButton::cancel(t!("Cancel")),
-                                ],
+                                &["Save", "Don't Save", "Cancel"],
                                 cx,
                             ))
                         } else {
@@ -2672,6 +2610,30 @@ impl Pane {
 
     pub fn toolbar(&self) -> &Entity<Toolbar> {
         &self.toolbar
+    }
+
+    pub fn remove_navigation_history_paths(
+        &mut self,
+        project_paths: &HashSet<ProjectPath>,
+        cx: &mut Context<Self>,
+    ) {
+        let open_item_ids = self
+            .items
+            .iter()
+            .map(|item| item.item_id())
+            .collect::<HashSet<_>>();
+        let mut item_ids = HashSet::default();
+        self.nav_history
+            .for_each_entry(cx, &mut |entry, (path, _)| {
+                if project_paths.contains(&path) && !open_item_ids.contains(&entry.item.id()) {
+                    item_ids.insert(entry.item.id());
+                }
+            });
+        if item_ids.is_empty() {
+            return;
+        }
+        self.nav_history.remove_items(&item_ids);
+        self.history_updated(cx);
     }
 
     pub fn handle_deleted_project_item(
@@ -2871,7 +2833,7 @@ impl Pane {
         let icon = item
             .tab_icon(window, cx)?
             .size(IconSize::Small)
-            .color_if_unset(Color::Muted);
+            .color(Color::Muted);
 
         let item_diagnostic = item
             .project_path(cx)
@@ -2945,7 +2907,10 @@ impl Pane {
         let indicator = render_item_indicator(item.boxed_clone(), cx);
         let tab_tooltip_content = item.tab_tooltip_content(cx);
         let item_id = item.item_id();
+        let is_first_item = ix == 0;
+        let is_last_item = ix == self.items.len() - 1;
         let is_pinned = self.is_tab_pinned(ix);
+        let position_relative_to_active_item = ix.cmp(&self.active_item_index);
 
         let read_only_toggle = |toggleable: bool| {
             IconButton::new("toggle_read_only", IconName::FileLock)
@@ -2957,13 +2922,13 @@ impl Pane {
                 .tooltip(move |_, cx| {
                     if toggleable {
                         Tooltip::with_meta(
-                            t!("Unlock Tab"),
+                            "Unlock Tab",
                             None,
-                            t!("This will make this tab editable"),
+                            "This will make this tab editable",
                             cx,
                         )
                     } else {
-                        Tooltip::with_meta(t!("Locked Tab"), None, t!("This tab is read-only"), cx)
+                        Tooltip::with_meta("Locked Tab", None, "This tab is read-only", cx)
                     }
                 })
                 .on_click(cx.listener(move |pane, _, window, cx| {
@@ -2976,8 +2941,15 @@ impl Pane {
         let has_file_icon = icon.is_some();
 
         let capability = item.capability(cx);
-        let has_indicator = indicator.is_some();
+        let can_toggle_read_only = item.read_only_toggle_buffer(cx).is_some();
         let tab = Tab::new(ix)
+            .position(if is_first_item {
+                TabPosition::First
+            } else if is_last_item {
+                TabPosition::Last
+            } else {
+                TabPosition::Middle(position_relative_to_active_item)
+            })
             .close_side(match close_side {
                 ClosePosition::Left => ui::TabCloseSide::Start,
                 ClosePosition::Right => ui::TabCloseSide::End,
@@ -2989,10 +2961,9 @@ impl Pane {
                     if event.click_count() > 1 {
                         pane.unpreview_item_if_preview(item_id);
                         let extra_actions = item_handle.tab_extra_context_menu_actions(window, cx);
-                        let rename_label = i18n::translate(i18n::n!("Rename"));
                         if let Some((_, action)) = extra_actions
                             .into_iter()
-                            .find(|(label, _)| *label == rename_label)
+                            .find(|(label, _)| label.as_ref() == "Rename")
                         {
                             // Dispatch action directly through the focus handle to avoid
                             // relay_action's intermediate focus step which can interfere
@@ -3065,12 +3036,11 @@ impl Pane {
             .start_slot::<Indicator>(indicator)
             .map(|this| {
                 let end_slot_action: &'static dyn Action;
-                let end_slot_tooltip_text: SharedString;
+                let end_slot_tooltip_text: &'static str;
                 let end_slot = if is_pinned {
                     end_slot_action = &TogglePinTab;
-                    end_slot_tooltip_text = t!("Unpin Tab");
+                    end_slot_tooltip_text = "Unpin Tab";
                     IconButton::new("unpin tab", IconName::Pin)
-                        .when(has_indicator, |button| button.visible_on_hover(""))
                         .shape(IconButtonShape::Square)
                         .icon_color(Color::Muted)
                         .size(ButtonSize::None)
@@ -3083,10 +3053,9 @@ impl Pane {
                         save_intent: None,
                         close_pinned: false,
                     };
-                    end_slot_tooltip_text = t!("Close Tab");
+                    end_slot_tooltip_text = "Close Tab";
                     match show_close_button {
-                        ShowCloseButton::Always => IconButton::new("close tab", IconName::Close)
-                            .when(has_indicator, |button| button.visible_on_hover("")),
+                        ShowCloseButton::Always => IconButton::new("close tab", IconName::Close),
                         ShowCloseButton::Hover => {
                             IconButton::new("close tab", IconName::Close).visible_on_hover("")
                         }
@@ -3106,7 +3075,7 @@ impl Pane {
                         let focus_handle = focus_handle.clone();
                         this.tooltip(move |window, cx| {
                             Tooltip::for_action_in(
-                                end_slot_tooltip_text.clone(),
+                                end_slot_tooltip_text,
                                 end_slot_action,
                                 &window.focused(cx).unwrap_or_else(|| focus_handle.clone()),
                                 cx,
@@ -3121,12 +3090,10 @@ impl Pane {
             .child(
                 h_flex()
                     .id(("pane-tab-content", ix))
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(3.))
+                    .gap_1()
                     .children(if let Some(icon) = icon {
-                        Some(tab_icon_slot(icon, is_active).into_any_element())
-                    } else if !capability.editable() {
+                        Some(icon)
+                    } else if can_toggle_read_only && !capability.editable() {
                         Some(read_only_toggle(capability == Capability::Read).into_any_element())
                     } else {
                         None
@@ -3139,7 +3106,7 @@ impl Pane {
                             } else {
                                 this.tooltip(move |_, cx| {
                                     let text = text.clone();
-                                    Tooltip::with_meta(text, None, t!("Read-Only Tab"), cx)
+                                    Tooltip::with_meta(text, None, "Read-Only Tab", cx)
                                 })
                             }
                         }
@@ -3148,9 +3115,10 @@ impl Pane {
                         }
                         None => this,
                     })
-                    .when(capability == Capability::Read && has_file_icon, |this| {
-                        this.child(read_only_toggle(true))
-                    }),
+                    .when(
+                        can_toggle_read_only && capability == Capability::Read && has_file_icon,
+                        |this| this.child(read_only_toggle(true)),
+                    ),
             );
 
         let single_entry_to_resolve = (self.items[ix].buffer_kind(cx) == ItemBufferKind::Singleton)
@@ -3206,7 +3174,7 @@ impl Pane {
                     if let Some(pane) = pane.upgrade() {
                         menu = menu
                             .entry(
-                                t!("Close"),
+                                "Close",
                                 Some(Box::new(close_active_item_action)),
                                 window.handler_for(&pane, move |pane, window, cx| {
                                     pane.close_item_by_id(item_id, SaveIntent::Close, window, cx)
@@ -3214,7 +3182,7 @@ impl Pane {
                                 }),
                             )
                             .item(ContextMenuItem::Entry(
-                                ContextMenuEntry::new(t!("Close Others"))
+                                ContextMenuEntry::new("Close Others")
                                     .action(Box::new(close_inactive_items_action.clone()))
                                     .disabled(total_items == 1)
                                     .handler(window.handler_for(&pane, move |pane, window, cx| {
@@ -3230,7 +3198,7 @@ impl Pane {
                             // We make this optional, instead of using disabled as to not overwhelm the context menu unnecessarily
                             .extend(has_multibuffer_items.then(|| {
                                 ContextMenuItem::Entry(
-                                    ContextMenuEntry::new(t!("Close Multibuffers"))
+                                    ContextMenuEntry::new("Close Multibuffers")
                                         .action(Box::new(close_multibuffers_action.clone()))
                                         .handler(window.handler_for(
                                             &pane,
@@ -3247,7 +3215,7 @@ impl Pane {
                             }))
                             .separator()
                             .item(ContextMenuItem::Entry(
-                                ContextMenuEntry::new(t!("Close Left"))
+                                ContextMenuEntry::new("Close Left")
                                     .action(Box::new(close_items_to_the_left_action.clone()))
                                     .disabled(!has_items_to_left)
                                     .handler(window.handler_for(&pane, move |pane, window, cx| {
@@ -3261,7 +3229,7 @@ impl Pane {
                                     })),
                             ))
                             .item(ContextMenuItem::Entry(
-                                ContextMenuEntry::new(t!("Close Right"))
+                                ContextMenuEntry::new("Close Right")
                                     .action(Box::new(close_items_to_the_right_action.clone()))
                                     .disabled(!has_items_to_right)
                                     .handler(window.handler_for(&pane, move |pane, window, cx| {
@@ -3276,7 +3244,7 @@ impl Pane {
                             ))
                             .separator()
                             .item(ContextMenuItem::Entry(
-                                ContextMenuEntry::new(t!("Close Clean"))
+                                ContextMenuEntry::new("Close Clean")
                                     .action(Box::new(close_clean_items_action.clone()))
                                     .disabled(!has_clean_items)
                                     .handler(window.handler_for(&pane, move |pane, window, cx| {
@@ -3289,7 +3257,7 @@ impl Pane {
                                     })),
                             ))
                             .entry(
-                                t!("Close All"),
+                                "Close All",
                                 Some(Box::new(close_all_items_action.clone())),
                                 window.handler_for(&pane, move |pane, window, cx| {
                                     pane.close_all_items(&close_all_items_action, window, cx)
@@ -3301,7 +3269,7 @@ impl Pane {
                             menu.separator().map(|this| {
                                 if is_pinned {
                                     this.entry(
-                                        t!("Unpin Tab"),
+                                        "Unpin Tab",
                                         Some(TogglePinTab.boxed_clone()),
                                         window.handler_for(&pane, move |pane, window, cx| {
                                             pane.unpin_tab_at(ix, window, cx);
@@ -3309,7 +3277,7 @@ impl Pane {
                                     )
                                 } else {
                                     this.entry(
-                                        t!("Pin Tab"),
+                                        "Pin Tab",
                                         Some(TogglePinTab.boxed_clone()),
                                         window.handler_for(&pane, move |pane, window, cx| {
                                             pane.pin_tab_at(ix, window, cx);
@@ -3319,11 +3287,11 @@ impl Pane {
                             })
                         };
 
-                        if capability != Capability::ReadOnly {
+                        if can_toggle_read_only && capability != Capability::ReadOnly {
                             let read_only_label = if capability.editable() {
-                                t!("Make Tab Read-Only")
+                                "Make Tab Read-Only"
                             } else {
-                                t!("Make Tab Editable")
+                                "Make Tab Editable"
                             };
                             menu = menu.separator().entry(
                                 read_only_label,
@@ -3393,8 +3361,8 @@ impl Pane {
                                 .separator()
                                 .when_some(entry_abs_path, |menu, abs_path| {
                                     menu.entry(
-                                        t!("Copy Path"),
-                                        Some(Box::new(aaykra_actions::workspace::CopyPath)),
+                                        "Copy Path",
+                                        Some(Box::new(zed_actions::workspace::CopyPath)),
                                         window.handler_for(&pane, move |_, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 abs_path.to_string_lossy().into_owned(),
@@ -3404,8 +3372,8 @@ impl Pane {
                                 })
                                 .when_some(relative_path, |menu, relative_path| {
                                     menu.entry(
-                                        t!("Copy Relative Path"),
-                                        Some(Box::new(aaykra_actions::workspace::CopyRelativePath)),
+                                        "Copy Relative Path",
+                                        Some(Box::new(zed_actions::workspace::CopyRelativePath)),
                                         window.handler_for(&pane, move |this, _, cx| {
                                             let Some(project) = this.project.upgrade() else {
                                                 return;
@@ -3423,7 +3391,7 @@ impl Pane {
                                         project_path.clone(),
                                         |menu, project_path| {
                                             menu.entry(
-                                                t!("Open File Permalink"),
+                                                "Open File Permalink",
                                                 Some(OpenFilePermalink.boxed_clone()),
                                                 window.handler_for(&pane, {
                                                     let project_path = project_path.clone();
@@ -3443,7 +3411,7 @@ impl Pane {
                                                 }),
                                             )
                                             .entry(
-                                                t!("Copy File Permalink"),
+                                                "Copy File Permalink",
                                                 Some(CopyFilePermalink.boxed_clone()),
                                                 window.handler_for(
                                                     &pane,
@@ -3469,7 +3437,9 @@ impl Pane {
                                     menu.when_some(reveal_path, |menu, reveal_path| {
                                         menu.separator().entry(
                                             ui::utils::reveal_in_file_manager_label(is_remote),
-                                            Some(Box::new(aaykra_actions::editor::RevealInFileManager)),
+                                            Some(Box::new(
+                                                zed_actions::editor::RevealInFileManager,
+                                            )),
                                             window.handler_for(&pane, move |pane, _, cx| {
                                                 if let Some(project) = pane.project.upgrade() {
                                                     project.update(cx, |project, cx| {
@@ -3485,7 +3455,7 @@ impl Pane {
                                 .map(pin_tab_entries)
                                 .when(visible_in_project_panel, |menu| {
                                     menu.entry(
-                                        t!("Reveal In Project Panel"),
+                                        "Reveal In Project Panel",
                                         Some(Box::new(RevealInProjectPanel::default())),
                                         window.handler_for(&pane, move |pane, _, cx| {
                                             pane.project
@@ -3500,7 +3470,7 @@ impl Pane {
                                 })
                                 .when_some(parent_abs_path, |menu, parent_abs_path| {
                                     menu.entry(
-                                        t!("Open in Terminal"),
+                                        "Open in Terminal",
                                         Some(Box::new(OpenInTerminal)),
                                         window.handler_for(&pane, move |_, window, cx| {
                                             window.dispatch_action(
@@ -3554,7 +3524,7 @@ impl Pane {
                 let focus_handle = focus_handle.clone();
                 move |window, cx| {
                     Tooltip::for_action_in(
-                        t!("Go Back"),
+                        "Go Back",
                         &GoBack,
                         &window.focused(cx).unwrap_or_else(|| focus_handle.clone()),
                         cx,
@@ -3577,7 +3547,7 @@ impl Pane {
                 let focus_handle = focus_handle.clone();
                 move |window, cx| {
                     Tooltip::for_action_in(
-                        t!("Go Forward"),
+                        "Go Forward",
                         &GoForward,
                         &window.focused(cx).unwrap_or_else(|| focus_handle.clone()),
                         cx,
@@ -3675,8 +3645,6 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Pane>,
     ) -> AnyElement {
-        let render_trailing_tab_button = self.render_trailing_tab_button.clone();
-        let trailing_button = render_trailing_tab_button(self, window, cx);
         let tab_bar = self
             .configure_tab_bar_start(
                 TabBar::new("tab_bar"),
@@ -3694,8 +3662,6 @@ impl Pane {
                 let is_scrollable = max_scroll > px(2.0);
                 let has_active_unpinned_tab = self.active_item_index >= self.pinned_tab_count;
                 h_flex()
-                    .gap_1()
-                    .pl_1()
                     .children(pinned_tabs)
                     .when(is_scrollable && is_scrolled, |this| {
                         this.when(has_active_unpinned_tab, |this| this.border_r_2())
@@ -3703,12 +3669,7 @@ impl Pane {
                             .border_color(cx.theme().colors().border)
                     })
             }))
-            .child(self.render_unpinned_tabs_container(
-                unpinned_tabs,
-                trailing_button,
-                tab_count,
-                cx,
-            ));
+            .child(self.render_unpinned_tabs_container(unpinned_tabs, tab_count, cx));
         tab_bar.into_any_element()
     }
 
@@ -3722,8 +3683,6 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Pane>,
     ) -> AnyElement {
-        let render_trailing_tab_button = self.render_trailing_tab_button.clone();
-        let trailing_button = render_trailing_tab_button(self, window, cx);
         let pinned_tab_bar = self
             .configure_tab_bar_start(
                 TabBar::new("pinned_tab_bar"),
@@ -3738,8 +3697,6 @@ impl Pane {
                     .debug_selector(|| "pinned_tabs_row".into())
                     .overflow_x_scroll()
                     .w_full()
-                    .gap_1()
-                    .px_1()
                     .children(pinned_tabs)
                     .child(self.render_pinned_tab_bar_drop_target(cx)),
             );
@@ -3750,7 +3707,6 @@ impl Pane {
             .child(
                 TabBar::new("unpinned_tab_bar").child(self.render_unpinned_tabs_container(
                     unpinned_tabs,
-                    trailing_button,
                     tab_count,
                     cx,
                 )),
@@ -3761,7 +3717,6 @@ impl Pane {
     fn render_unpinned_tabs_container(
         &mut self,
         unpinned_tabs: Vec<AnyElement>,
-        trailing_button: Option<AnyElement>,
         tab_count: usize,
         cx: &mut Context<Pane>,
     ) -> impl IntoElement {
@@ -3769,20 +3724,11 @@ impl Pane {
             .id("unpinned tabs")
             .overflow_x_scroll()
             .w_full()
-            .gap_1()
-            .px_1()
             .track_scroll(&self.tab_bar_scroll_handle)
-            .on_scroll_wheel(cx.listener(|this, _, _, _| {
+            .on_scroll(cx.listener(|this, _, _, _| {
                 this.suppress_scroll = true;
             }))
             .children(unpinned_tabs)
-            .children(trailing_button.map(|button| {
-                h_flex()
-                    .h(Tab::container_height(cx))
-                    .flex_none()
-                    .px(DynamicSpacing::Base02.rems(cx))
-                    .child(button)
-            }))
             .child(self.render_tab_bar_drop_target(tab_count, cx))
     }
 
@@ -3909,13 +3855,6 @@ impl Pane {
         };
         self.can_split_predicate = can_split_predicate;
         if !can_split {
-            return;
-        }
-        if self
-            .active_item()
-            .is_some_and(|item| item.claims_drop(event.dragged_item(), cx))
-        {
-            self.drag_split_direction = None;
             return;
         }
 
@@ -4229,10 +4168,14 @@ impl Pane {
             .update(cx, |workspace, cx| {
                 let project = workspace.project().read(cx);
 
+                if project.is_via_collab() {
+                    workspace.show_error("Cannot drop files on a remote project", cx);
+                    return (true, false);
+                }
                 if project.is_via_remote_server() {
                     if !project.is_via_wsl(cx) {
                         workspace.show_error(
-                            t!("Cannot drop local files on a remote SSH project").to_string(),
+                            "Cannot drop local files on a remote SSH/Docker project",
                             cx,
                         );
                         return (true, false);
@@ -4290,8 +4233,7 @@ impl Pane {
                             workspace
                                 .update_in(cx, |workspace, _, cx| {
                                     workspace.show_error(
-                                        t!("Could not translate the dropped paths into WSL paths")
-                                            .to_string(),
+                                        "Could not translate the dropped paths into WSL paths",
                                         cx,
                                     );
                                 })
@@ -4328,10 +4270,7 @@ impl Pane {
                         _ = workspace.update_in(cx, |workspace, window, cx| {
                             for item in opened_items.into_iter().flatten() {
                                 if let Err(e) = item {
-                                    workspace.show_error(
-                                        t!("Error: {error}", error = e).to_string(),
-                                        cx,
-                                    );
+                                    workspace.show_error(format!("Error: {e}"), cx);
                                 }
                             }
                             if to_pane.read(cx).items_len() == 0 {
@@ -4426,12 +4365,36 @@ fn default_render_tab_bar_buttons(
         // Instead we need to replicate the spacing from the [TabBar]'s `end_slot` here.
         .gap(DynamicSpacing::Base04.rems(cx))
         .child(
+            PopoverMenu::new("pane-tab-bar-popover-menu")
+                .trigger_with_tooltip(
+                    IconButton::new("plus", IconName::Plus).icon_size(IconSize::Small),
+                    Tooltip::text("New…"),
+                )
+                .anchor(Anchor::TopRight)
+                .with_handle(pane.new_item_context_menu_handle.clone())
+                .menu(move |window, cx| {
+                    Some(ContextMenu::build(window, cx, |menu, _, _| {
+                        menu.action("New File", NewFile.boxed_clone())
+                            .action("Open File", ToggleFileFinder::default().boxed_clone())
+                            .separator()
+                            .action("Search Project", DeploySearch::default().boxed_clone())
+                            .action("Search Symbols", ToggleProjectSymbols.boxed_clone())
+                            .separator()
+                            .action("New Terminal", NewTerminal::default().boxed_clone())
+                            .action(
+                                "New Center Terminal",
+                                NewCenterTerminal::default().boxed_clone(),
+                            )
+                    }))
+                }),
+        )
+        .child(
             PopoverMenu::new("pane-tab-bar-split")
                 .trigger_with_tooltip(
                     IconButton::new("split", IconName::Split)
                         .icon_size(IconSize::Small)
                         .disabled(!can_clone && !can_split_move),
-                    Tooltip::text(t!("Split Pane")),
+                    Tooltip::text("Split Pane"),
                 )
                 .anchor(Anchor::TopRight)
                 .with_handle(pane.split_item_context_menu_handle.clone())
@@ -4439,15 +4402,15 @@ fn default_render_tab_bar_buttons(
                     ContextMenu::build(window, cx, |menu, _, _| {
                         let mode = SplitMode::MovePane;
                         if can_split_move {
-                            menu.action(t!("Split Right"), SplitRight { mode }.boxed_clone())
-                                .action(t!("Split Left"), SplitLeft { mode }.boxed_clone())
-                                .action(t!("Split Up"), SplitUp { mode }.boxed_clone())
-                                .action(t!("Split Down"), SplitDown { mode }.boxed_clone())
+                            menu.action("Split Right", SplitRight { mode }.boxed_clone())
+                                .action("Split Left", SplitLeft { mode }.boxed_clone())
+                                .action("Split Up", SplitUp { mode }.boxed_clone())
+                                .action("Split Down", SplitDown { mode }.boxed_clone())
                         } else {
-                            menu.action(t!("Split Right"), SplitRight::default().boxed_clone())
-                                .action(t!("Split Left"), SplitLeft::default().boxed_clone())
-                                .action(t!("Split Up"), SplitUp::default().boxed_clone())
-                                .action(t!("Split Down"), SplitDown::default().boxed_clone())
+                            menu.action("Split Right", SplitRight::default().boxed_clone())
+                                .action("Split Left", SplitLeft::default().boxed_clone())
+                                .action("Split Up", SplitUp::default().boxed_clone())
+                                .action("Split Down", SplitDown::default().boxed_clone())
                         }
                     })
                     .into()
@@ -4464,11 +4427,7 @@ fn default_render_tab_bar_buttons(
                 }))
                 .tooltip(move |_window, cx| {
                     Tooltip::for_action(
-                        if zoomed {
-                            tc!("pane", "Zoom Out")
-                        } else {
-                            tc!("pane", "Zoom In")
-                        },
+                        if zoomed { "Zoom Out" } else { "Zoom In" },
                         &ToggleZoom,
                         cx,
                     )
@@ -4479,25 +4438,6 @@ fn default_render_tab_bar_buttons(
     (None, right_children)
 }
 
-fn default_render_trailing_tab_button(
-    pane: &mut Pane,
-    _window: &mut Window,
-    cx: &mut Context<Pane>,
-) -> Option<AnyElement> {
-    let focus_handle = pane.focus_handle.clone();
-    Some(
-        IconButton::new("new-file", IconName::Plus)
-            .icon_size(IconSize::Small)
-            .tooltip(move |_window, cx| {
-                Tooltip::for_action_in(t!("New File"), &NewFile, &focus_handle, cx)
-            })
-            .on_click(cx.listener(|_pane, _, window, cx| {
-                window.dispatch_action(NewFile.boxed_clone(), cx);
-            }))
-            .into_any_element(),
-    )
-}
-
 impl Focusable for Pane {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -4506,7 +4446,7 @@ impl Focusable for Pane {
 
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut key_context = KeyContext::new_with_defaults();
+        let mut key_context = KeyContext::new_with_defaults(cx.platform_info().os);
         key_context.add("Pane");
         if self.active_item().is_none() {
             key_context.add("EmptyPane");
@@ -4684,7 +4624,8 @@ impl Render for Pane {
                 },
             ))
             .on_action(cx.listener(|_, _: &menu::Cancel, window, cx| {
-                if !cx.stop_active_drag(window) {
+                if cx.stop_active_drag(window) {
+                } else {
                     cx.propagate();
                 }
             }))
@@ -4871,6 +4812,20 @@ impl ItemNavHistory {
     pub fn pop_forward(&mut self, cx: &mut App) -> Option<NavigationEntry> {
         self.history.pop(NavigationMode::GoingForward, cx)
     }
+
+    pub(crate) fn push_path(
+        &mut self,
+        project_path: ProjectPath,
+        absolute_path: PathBuf,
+        cx: &mut App,
+    ) {
+        self.history
+            .0
+            .lock()
+            .paths_by_item
+            .insert(self.item.id(), (project_path, Some(absolute_path)));
+        self.push::<()>(None, None, cx);
+    }
 }
 
 impl NavHistory {
@@ -5036,18 +4991,15 @@ impl NavHistory {
     pub fn remove_item(&mut self, item_id: EntityId) {
         let mut state = self.0.lock();
         state.paths_by_item.remove(&item_id);
-        state
-            .backward_stack
-            .retain(|entry| entry.item.id() != item_id);
-        state
-            .forward_stack
-            .retain(|entry| entry.item.id() != item_id);
-        state
-            .closed_stack
-            .retain(|entry| entry.item.id() != item_id);
-        state
-            .tag_stack
-            .retain(|entry| entry.origin.item.id() != item_id && entry.target.item.id() != item_id);
+        state.retain_entries(|id| id != item_id);
+    }
+
+    pub fn remove_items(&mut self, item_ids: &HashSet<EntityId>) {
+        let mut state = self.0.lock();
+        for item_id in item_ids {
+            state.paths_by_item.remove(item_id);
+        }
+        state.retain_entries(|id| !item_ids.contains(&id));
     }
 
     pub fn rename_item(
@@ -5112,6 +5064,22 @@ impl NavHistoryState {
             });
         }
     }
+
+    fn retain_entries(&mut self, retain: impl Fn(EntityId) -> bool) {
+        self.backward_stack.retain(|entry| retain(entry.item.id()));
+        self.forward_stack.retain(|entry| retain(entry.item.id()));
+        self.closed_stack.retain(|entry| retain(entry.item.id()));
+        let old_position = self.tag_stack_pos;
+        let mut index = 0;
+        self.tag_stack.retain(|entry| {
+            let keep = retain(entry.origin.item.id()) && retain(entry.target.item.id());
+            if index < old_position && !keep {
+                self.tag_stack_pos -= 1;
+            }
+            index += 1;
+            keep
+        });
+    }
 }
 
 fn dirty_message_for(buffer_path: Option<ProjectPath>, path_style: PathStyle) -> String {
@@ -5122,13 +5090,12 @@ fn dirty_message_for(buffer_path: Option<ProjectPath>, path_style: PathStyle) ->
     match path {
         Some(path) => {
             let path = truncate_and_remove_front(&path, 80);
-            t!(
-                "{path} contains unsaved edits. Do you want to save it?",
-                path = MarkdownInlineCode(path.as_str())
+            format!(
+                "{} contains unsaved edits. Do you want to save it?",
+                MarkdownInlineCode(path.as_str())
             )
-            .to_string()
         }
-        None => t!("This buffer contains unsaved edits. Do you want to save it?").to_string(),
+        None => "This buffer contains unsaved edits. Do you want to save it?".to_string(),
     }
 }
 
@@ -5136,15 +5103,6 @@ pub fn tab_details(items: &[Box<dyn ItemHandle>], _window: &Window, cx: &App) ->
     util::disambiguate::compute_disambiguation_details(items, |item, detail| {
         item.tab_content_text(detail, cx)
     })
-}
-
-fn tab_icon_slot(icon: AnyElement, is_active: bool) -> impl IntoElement {
-    h_flex()
-        .flex_none()
-        .size(px(18.))
-        .justify_center()
-        .when(!is_active, |slot| slot.opacity(0.78))
-        .child(icon)
 }
 
 pub fn render_item_indicator(item: Box<dyn ItemHandle>, cx: &App) -> Option<Indicator> {
@@ -5180,7 +5138,7 @@ impl Render for DraggedTab {
                 .tab_icon_element(self.item.as_ref(), self.is_active, window, cx);
         Tab::new("")
             .toggle_state(self.is_active)
-            .children(icon.map(|icon| tab_icon_slot(icon, self.is_active)))
+            .children(icon)
             .child(label)
             .render(window, cx)
             .font(ui_font)
@@ -5262,6 +5220,162 @@ mod tests {
             }
             is_dragged_tab
         }
+    }
+
+    #[gpui::test]
+    async fn test_invalid_item_identity_deduplication(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(util::path!("/root"), serde_json::json!({ "file.bin": "" }))
+            .await;
+        let project = Project::test(fs, [util::path!("/root").as_ref()], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let mut original_item_id = None;
+
+        for replace_identity in [false, false, true] {
+            if replace_identity {
+                project.update(cx, |project, cx| {
+                    let worktree_id = project.worktrees(cx).next().unwrap().read(cx).id();
+                    project.remove_worktree(worktree_id, cx);
+                });
+                project
+                    .update(cx, |project, cx| {
+                        project.find_or_create_worktree(util::path!("/root"), true, cx)
+                    })
+                    .await
+                    .unwrap();
+            }
+
+            let (item, expected_item_id, project_path) = pane.update_in(cx, |pane, window, cx| {
+                let absolute_path = util::path!("/root/file.bin").as_ref();
+                let (worktree, path) = project.read(cx).find_worktree(absolute_path, cx).unwrap();
+                let project_path = ProjectPath {
+                    worktree_id: worktree.read(cx).id(),
+                    path,
+                };
+                let new_item = cx.new(|cx| {
+                    InvalidItemView::new(
+                        absolute_path,
+                        true,
+                        &anyhow::anyhow!("binary file"),
+                        window,
+                        cx,
+                    )
+                    .with_project_path(worktree, project_path.clone())
+                });
+                let expected_item_id = if replace_identity {
+                    new_item.entity_id()
+                } else {
+                    *original_item_id.get_or_insert(new_item.entity_id())
+                };
+                let item = pane.open_item(
+                    None,
+                    project_path.clone(),
+                    true,
+                    false,
+                    true,
+                    None,
+                    window,
+                    cx,
+                    Box::new(move |_, _, _| new_item.boxed_clone()),
+                );
+                (item, expected_item_id, project_path)
+            });
+            assert_eq!(item.item_id(), expected_item_id);
+            cx.run_until_parked();
+            pane.read_with(cx, |pane, cx| {
+                assert_eq!(
+                    pane.items().map(|item| item.item_id()).collect::<Vec<_>>(),
+                    vec![expected_item_id],
+                );
+                assert_eq!(
+                    pane.active_item().unwrap().project_path(cx),
+                    Some(project_path)
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    async fn test_remove_navigation_history_paths(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let [live, first_removed, second_removed, retained] = std::array::from_fn(|index| {
+            cx.new(|cx| {
+                TestItem::new(cx).with_project_items(&[TestProjectItem::new(
+                    index as u64,
+                    &format!("{index}.rs"),
+                    cx,
+                )])
+            })
+        });
+        pane.update_in(cx, |pane, window, cx| {
+            pane.add_item(Box::new(live.clone()), false, false, None, window, cx);
+        });
+        let entry = |item: &Entity<TestItem>| NavigationEntry {
+            item: Arc::new(item.downgrade()),
+            data: None,
+            timestamp: 0,
+            is_preview: false,
+            row: None,
+        };
+        pane.update(cx, |pane, cx| {
+            {
+                let mut state = pane.nav_history.0.lock();
+                let items = [&live, &first_removed, &second_removed, &retained];
+                state.backward_stack = items.map(entry).into();
+                state.forward_stack = state.backward_stack.clone();
+                state.closed_stack = state.backward_stack.clone();
+                for item in items {
+                    state
+                        .paths_by_item
+                        .insert(item.entity_id(), (item.project_path(cx).unwrap(), None));
+                }
+            }
+            let history = pane.nav_history_mut();
+            history.push_tag(entry(&first_removed), entry(&second_removed));
+            history.push_tag(entry(&live), entry(&retained));
+            assert_eq!(
+                history.pop_tag(TagNavigationMode::Older).unwrap().item.id(),
+                live.entity_id()
+            );
+            let paths = [&live, &first_removed, &second_removed]
+                .map(|item| item.project_path(cx).unwrap())
+                .into_iter()
+                .collect::<HashSet<_>>();
+            pane.remove_navigation_history_paths(&paths, cx);
+            {
+                let state = pane.nav_history.0.lock();
+                for stack in [
+                    &state.backward_stack,
+                    &state.forward_stack,
+                    &state.closed_stack,
+                ] {
+                    assert_eq!(
+                        stack
+                            .iter()
+                            .map(|entry| entry.item.id())
+                            .collect::<Vec<_>>(),
+                        vec![live.entity_id(), retained.entity_id()]
+                    );
+                }
+                assert_eq!(state.paths_by_item.len(), 2);
+            }
+            assert_eq!(
+                pane.nav_history_mut()
+                    .pop_tag(TagNavigationMode::Newer)
+                    .unwrap()
+                    .item
+                    .id(),
+                retained.entity_id()
+            );
+        });
     }
 
     #[gpui::test]
@@ -7464,6 +7578,116 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_move_item(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+
+        let [first_item, _, _] = set_labeled_items(&pane, ["A", "B*", "C"], cx);
+
+        let add_item_event_count = Rc::new(Cell::new(0));
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&pane, {
+                let add_item_event_count = add_item_event_count.clone();
+                move |_pane, event: &Event, _cx| {
+                    if matches!(event, Event::AddItem { .. }) {
+                        add_item_event_count.set(add_item_event_count.get() + 1);
+                    }
+                }
+            })
+        });
+
+        pane.update_in(cx, |pane, window, cx| {
+            // move pane
+            pane.add_item(first_item, false, false, Some(1), window, cx)
+        });
+
+        assert_item_labels(&pane, ["B", "A*", "C"], cx);
+        assert_eq!(add_item_event_count.get(), 0);
+
+        add_labeled_item(&pane, "D", false, cx);
+        assert_eq!(add_item_event_count.get(), 1);
+    }
+
+    #[gpui::test]
+    async fn test_move_item_to_different_pane(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let pane1 = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let pane2 = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.split_pane(pane1.clone(), SplitDirection::Right, window, cx)
+        });
+
+        let item_a = pane1.update_in(cx, |pane, window, cx| {
+            let item = Box::new(cx.new(|cx| {
+                TestItem::new(cx)
+                    .with_buffer_kind(ItemBufferKind::Singleton)
+                    .with_label("a")
+                    .with_project_items(&[TestProjectItem::new(1, "one.txt", cx)])
+            }));
+            pane.add_item(item.clone(), false, false, None, window, cx);
+            item
+        });
+
+        pane2.update_in(cx, |pane, window, cx| {
+            let item = Box::new(cx.new(|cx| {
+                TestItem::new(cx)
+                    .with_buffer_kind(ItemBufferKind::Singleton)
+                    .with_label("b")
+                    .with_project_items(&[TestProjectItem::new(1, "one.txt", cx)])
+            }));
+            pane.add_item(item.clone(), false, false, None, window, cx);
+            item
+        });
+
+        assert_item_labels(&pane1, ["a*"], cx);
+        assert_item_labels(&pane2, ["b*"], cx);
+
+        let add_item_event_count = Rc::new(Cell::new(0));
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&pane2, {
+                let add_item_event_count = add_item_event_count.clone();
+                move |_pane, event: &Event, _cx| {
+                    if matches!(event, Event::AddItem { .. }) {
+                        add_item_event_count.set(add_item_event_count.get() + 1);
+                    }
+                }
+            })
+        });
+        workspace.update_in(cx, |_, window, cx| {
+            move_item(
+                &pane1,
+                &pane2,
+                item_a.clone().entity_id(),
+                2,
+                true,
+                window,
+                cx,
+            );
+        });
+
+        assert_item_labels(&pane1, [], cx);
+        assert_item_labels(&pane2, ["a*"], cx);
+
+        assert_eq!(add_item_event_count.get(), 1);
+
+        let pane_holding_item_a = workspace.read_with(cx, |workspace, _| {
+            let pane_id = workspace.pane_for_item_id(item_a.item_id()).unwrap();
+            pane_id
+        });
+        assert_eq!(pane_holding_item_a.entity_id(), pane2.entity_id());
+    }
+
+    #[gpui::test]
     async fn test_add_item_with_same_project_entries(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
@@ -8623,7 +8847,7 @@ mod tests {
         // Assert
         let tab_bar_scroll_handle =
             pane.update_in(cx, |pane, _window, _cx| pane.tab_bar_scroll_handle.clone());
-        assert_eq!(tab_bar_scroll_handle.children_count(), 7);
+        assert_eq!(tab_bar_scroll_handle.children_count(), 6);
         let tab_bounds = cx.debug_bounds("TAB-4").unwrap();
         let new_tab_button_bounds = cx.debug_bounds("ICON-Plus").unwrap();
         let scroll_bounds = tab_bar_scroll_handle.bounds();

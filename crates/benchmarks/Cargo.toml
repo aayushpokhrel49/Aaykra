@@ -8,6 +8,7 @@ license = "GPL-3.0-or-later"
 [lib]
 path = "src/benchmarks.rs"
 doctest = false
+test = false
 
 [lints]
 workspace = true
@@ -16,6 +17,9 @@ workspace = true
 rand.workspace = true
 
 [dev-dependencies]
+action_log.workspace = true
+agent = { workspace = true, features = ["test-support"] }
+agent_settings.workspace = true
 assets.workspace = true
 criterion.workspace = true
 editor = { workspace = true, features = ["test-support"] }
@@ -25,10 +29,12 @@ gpui_platform = { workspace = true, features = ["bench-support", "font-kit"] }
 indoc.workspace = true
 itertools.workspace = true
 language = { workspace = true, features = ["test-support"] }
+language_model = { workspace = true, features = ["test-support"] }
 lsp = { workspace = true, features = ["test-support"] }
 markdown.workspace = true
 multi_buffer.workspace = true
 project = { workspace = true, features = ["test-support"] }
+prompt_store.workspace = true
 rpc.workspace = true
 serde_json.workspace = true
 settings = { workspace = true, features = ["test-support"] }
@@ -37,7 +43,7 @@ theme = { workspace = true, features = ["test-support"] }
 theme_settings.workspace = true
 ui.workspace = true
 util = { workspace = true, features = ["test-support"] }
-aaykra_actions.workspace = true
+zed_actions.workspace = true
 
 [package.metadata.cargo-shear]
 ignored = ["gpui_platform"]
@@ -48,6 +54,10 @@ harness = false
 
 [[bench]]
 name = "display_map"
+harness = false
+
+[[bench]]
+name = "edit_file_tool"
 harness = false
 
 [[bench]]

@@ -19,6 +19,10 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: platform_default
     pub text_rendering_mode: Option<TextRenderingMode>,
+    /// Whether to render windows using the Display P3 color space (macOS only).
+    ///
+    /// Default: false
+    pub use_display_p3: Option<bool>,
     /// Layout mode for the bottom dock
     ///
     /// Default: contained
@@ -45,7 +49,7 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: off
     pub autosave: Option<AutosaveSetting>,
-    /// Controls previous session restoration in freshly launched Aaykra instance.
+    /// Controls previous session restoration in freshly launched Zed instance.
     /// Values: empty_tab, last_workspace, last_session, launchpad
     /// Default: last_session
     pub restore_on_startup: Option<RestoreOnStartupBehavior>,
@@ -81,19 +85,19 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: auto ("on" on macOS, "off" otherwise)
     pub when_closing_with_no_tabs: Option<CloseWindowWhenNoItems>,
-    /// Whether to optimize Aaykra's interface for assistive technology such as
+    /// Whether to optimize Zed's interface for assistive technology such as
     /// screen readers.
     ///
     /// Default: false
     pub accessible_mode: Option<bool>,
     /// Whether to use the system provided dialogs for Open and Save As.
-    /// When set to false, Aaykra will use the built-in keyboard-first pickers.
+    /// When set to false, Zed will use the built-in keyboard-first pickers.
     ///
     /// Default: true
     pub use_system_path_prompts: Option<bool>,
     /// Whether to use the system provided prompts.
-    /// When set to false, Aaykra will use the built-in prompts.
-    /// Note that this setting has no effect on Linux, where Aaykra will always
+    /// When set to false, Zed will use the built-in prompts.
+    /// Note that this setting has no effect on Linux, where Zed will always
     /// use the built-in prompts.
     ///
     /// Default: true
@@ -109,6 +113,10 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: none
     pub max_tabs: Option<NonZeroUsize>,
+    /// What to show when opening a new window.
+    /// Values: empty_tab, launchpad, readme
+    /// Default: launchpad
+    pub on_new_window: Option<OnNewWindow>,
     /// What to do when the last window is closed
     ///
     /// Default: auto (nothing on macOS, "app quit" otherwise)
@@ -121,11 +129,11 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: false
     pub close_on_file_delete: Option<bool>,
-    /// Whether to allow windows to tab together based on the user’s tabbing preference (macOS only).
+    /// Whether to allow windows to tab together based on the user's tabbing preference (macOS only).
     ///
     /// Default: false
     pub use_system_window_tabs: Option<bool>,
-    /// Which fullscreen mode the `aaykra::ToggleFullScreen` action enters (macOS only).
+    /// Which fullscreen mode the `zed::ToggleFullScreen` action enters (macOS only).
     ///
     /// Default: native
     pub fullscreen_mode: Option<FullscreenMode>,
@@ -150,6 +158,8 @@ pub struct WorkspaceSettingsContent {
     /// and `${separator}`.
     /// `${separator}` is omitted when adjacent variables are empty,
     /// but literal text is preserved.
+    /// The collaboration indicator, when present, is appended after the
+    /// rendered template.
     /// If the template renders to nothing, the default template is used instead.
     ///
     /// Default: `${projectName}${separator}${fileName}`
@@ -159,7 +169,7 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: ` — `
     pub window_title_separator: Option<String>,
-    /// Controls whether Aaykra or the window manager or compositor draws window decorations on Linux.
+    /// Controls whether Zed or the window manager or compositor draws window decorations on Linux.
     ///
     /// Default: client
     pub window_decorations: Option<WindowDecorations>,
@@ -388,7 +398,7 @@ pub enum FullscreenMode {
     Simple,
 }
 
-/// Configures what draws Aaykra's window decorations on Linux.
+/// Configures what draws Zed's window decorations on Linux.
 /// This setting has no effect on other platforms.
 #[derive(
     Copy,
@@ -405,7 +415,7 @@ pub enum FullscreenMode {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum WindowDecorations {
-    /// Aaykra draws its own window decorations/titlebar (client-side decoration).
+    /// Zed draws its own window decorations/titlebar (client-side decoration).
     #[default]
     Client,
     /// The window manager or compositor draws the server-side window
@@ -463,7 +473,7 @@ impl CloseWindowWhenNoItems {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum CliDefaultOpenBehavior {
-    /// Open directories as a new workspace in the current Aaykra window's sidebar.
+    /// Open directories as a new workspace in the current Zed window's sidebar.
     #[default]
     #[strum(serialize = "Add to Existing Window")]
     ExistingWindow,
@@ -488,7 +498,7 @@ pub enum CliDefaultOpenBehavior {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum DefaultOpenBehavior {
-    /// Open projects in the current Aaykra window.
+    /// Open projects in the current Zed window.
     #[default]
     #[strum(serialize = "Add to Existing Window")]
     ExistingWindow,
@@ -518,7 +528,7 @@ pub enum RestoreOnStartupBehavior {
     EmptyTab,
     /// Restore the workspace that was closed last.
     LastWorkspace,
-    /// Restore all workspaces that were open when quitting Aaykra.
+    /// Restore all workspaces that were open when quitting Zed.
     #[default]
     LastSession,
     /// Show the launchpad with recent projects (no tabs).
@@ -545,46 +555,6 @@ pub struct TabBarSettingsContent {
     ///
     /// Default: false
     pub show_pinned_tabs_in_separate_row: Option<bool>,
-}
-
-#[derive(
-    Copy,
-    Clone,
-    Debug,
-    Default,
-    Serialize,
-    Deserialize,
-    PartialEq,
-    Eq,
-    JsonSchema,
-    MergeFrom,
-    strum::VariantArray,
-    strum::VariantNames,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ActivityBarPosition {
-    #[default]
-    Left,
-    Right,
-}
-
-#[with_fallible_options]
-#[derive(Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq)]
-pub struct ActivityBarSettingsContent {
-    /// Whether to show the activity bar. It holds the buttons for the left
-    /// and right dock panels, like the activity bar in VS Code.
-    ///
-    /// Default: true
-    pub show: Option<bool>,
-    /// Which side of the window the activity bar is on.
-    ///
-    /// Default: left
-    pub position: Option<ActivityBarPosition>,
-    /// Size of the activity bar icons, in pixels. The bar grows or shrinks
-    /// to fit them. When unset, the icons are 1.25 times the UI font size.
-    ///
-    /// Default: unset
-    pub icon_size: Option<crate::ActivityBarIconSize>,
 }
 
 #[with_fallible_options]
@@ -615,6 +585,12 @@ pub struct StatusBarSettingsContent {
     ///
     /// Default: non_utf8
     pub active_encoding_button: Option<EncodingDisplayOptions>,
+    /// Whether to show an indicator while multi-stroke input is pending.
+    /// If the input has a timeout, a countdown is shown and hovering the indicator pauses it.
+    /// Its binding preview popover is disabled when the which-key popup is enabled.
+    ///
+    /// Default: true
+    pub pending_keystrokes_indicator: Option<bool>,
 }
 
 #[derive(
@@ -750,6 +726,32 @@ pub struct CenteredLayoutSettings {
     JsonSchema,
     MergeFrom,
     PartialEq,
+    Eq,
+    Debug,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum OnNewWindow {
+    /// Show an empty untitled buffer when opening a new window
+    EmptyTab,
+    /// Show the launchpad with recent projects when opening a new window
+    #[default]
+    Launchpad,
+    /// Open a root-level README in a preview tab when opening a project with no open items.
+    /// Leave the pane empty if no README is found.
+    Readme,
+}
+
+#[derive(
+    Copy,
+    Clone,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
     Debug,
     strum::VariantArray,
     strum::VariantNames,
@@ -833,13 +835,11 @@ pub struct ProjectPanelSettingsContent {
     ///
     /// Default: right (Agentic layout), left (Classic layout)
     pub dock: Option<DockSide>,
-    /// How long to wait before showing the full path tooltip when hovering an entry.
-    ///
-    /// Default: default
+    // TODO
     pub title_tooltip_delay: Option<ProjectPanelTitleTooltipDelay>,
     /// Spacing between worktree entries in the project panel.
     ///
-    /// Default: standard
+    /// Default: comfortable
     pub entry_spacing: Option<ProjectPanelEntrySpacing>,
     /// Whether to show file icons in the project panel.
     ///
@@ -902,10 +902,6 @@ pub struct ProjectPanelSettingsContent {
     pub drag_and_drop: Option<bool>,
     /// Settings for automatically opening files.
     pub auto_open: Option<ProjectPanelAutoOpenSettings>,
-    /// Whether files open with a single click or a double click.
-    ///
-    /// Default: single_click
-    pub open_mode: Option<ProjectPanelOpenMode>,
     /// How to order sibling entries in the project panel.
     ///
     /// Default: directories_first
@@ -926,7 +922,7 @@ pub struct ProjectPanelSettingsContent {
     pub git_status_indicator: Option<bool>,
 }
 
-/// When the project panel shows the full path tooltip on hover.
+/// Controls the width of the git diff hunk indicators in the gutter.
 #[derive(
     Clone,
     Copy,
@@ -968,9 +964,9 @@ pub enum ProjectPanelTitleTooltipDelay {
 #[serde(rename_all = "snake_case")]
 pub enum ProjectPanelEntrySpacing {
     /// Comfortable spacing of entries.
+    #[default]
     Comfortable,
     /// The standard spacing of entries.
-    #[default]
     Standard,
 }
 
@@ -1007,29 +1003,6 @@ impl FolderIndicator {
     pub fn shows_icon(self) -> bool {
         matches!(self, Self::Icon | Self::Both)
     }
-}
-
-#[derive(
-    Copy,
-    Clone,
-    Debug,
-    Default,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    PartialEq,
-    Eq,
-    strum::VariantArray,
-    strum::VariantNames,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ProjectPanelOpenMode {
-    /// Open files with a single click.
-    #[default]
-    SingleClick,
-    /// Select files with a single click and open them with a double click.
-    DoubleClick,
 }
 
 #[derive(
@@ -1086,6 +1059,11 @@ pub enum ProjectPanelSortOrder {
     /// Pure Unicode codepoint comparison. No case folding, no natural number sorting.
     /// Uppercase ASCII sorts before lowercase. Accented characters sort after ASCII.
     Unicode,
+    /// Files are grouped by their last extension (case-insensitive) in ascending order,
+    /// with extensionless files, including dotfiles such as `.gitignore`, first.
+    /// Dotfiles with a further suffix, such as `.config.json`, keep that extension.
+    /// Within a group, names use the default natural sort.
+    Extension,
 }
 
 impl From<ProjectPanelSortMode> for util::paths::SortMode {
@@ -1105,6 +1083,7 @@ impl From<ProjectPanelSortOrder> for util::paths::SortOrder {
             ProjectPanelSortOrder::Upper => Self::Upper,
             ProjectPanelSortOrder::Lower => Self::Lower,
             ProjectPanelSortOrder::Unicode => Self::Unicode,
+            ProjectPanelSortOrder::Extension => Self::Extension,
         }
     }
 }

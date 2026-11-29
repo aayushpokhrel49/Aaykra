@@ -8,7 +8,6 @@ use gpui::{
     Focusable, InteractiveElement, ParentElement, Render, Styled, Subscription, Task, WeakEntity,
     Window,
 };
-use i18n::t;
 use itertools::Itertools;
 use picker::{Picker, PickerDelegate, highlighted_match_with_paths::HighlightedMatch};
 use project::{TaskSourceKind, task_store::TaskStore};
@@ -21,7 +20,7 @@ use ui::{
 
 use util::{ResultExt, truncate_and_trailoff};
 use workspace::{ModalView, Workspace};
-pub use aaykra_actions::{Rerun, Spawn};
+pub use zed_actions::{Rerun, Spawn};
 
 /// A modal used to spawn new tasks.
 pub struct TasksModalDelegate {
@@ -56,9 +55,9 @@ impl TasksModalDelegate {
             reveal_target: Some(RevealTarget::Center),
         }) = &task_overrides
         {
-            Arc::from(t!("Find a task, or run a command in the central pane").as_str())
+            Arc::from("Find a task, or run a command in the central pane")
         } else {
-            Arc::from(t!("Find a task, or run a command").as_str())
+            Arc::from("Find a task, or run a command")
         };
         Self {
             task_store,
@@ -570,9 +569,7 @@ impl PickerDelegate for TasksModalDelegate {
                                         .checked_sub(1);
                                     picker.refresh(window, cx);
                                 }))
-                                .tooltip(|_, cx| {
-                                    Tooltip::simple(t!("Delete from Recent Tasks"), cx)
-                                }),
+                                .tooltip(|_, cx| Tooltip::simple("Delete from Recent Tasks", cx)),
                         );
                         item.end_slot_on_hover(delete_button)
                     } else {
@@ -649,7 +646,7 @@ impl PickerDelegate for TasksModalDelegate {
             .last_scheduled_task(None)
             .is_some()
         {
-            Some((t!("Rerun Last Task"), Rerun::default().boxed_clone()))
+            Some(("Rerun Last Task", Rerun::default().boxed_clone()))
         } else {
             None
         };
@@ -678,14 +675,14 @@ impl PickerDelegate for TasksModalDelegate {
                     if (current_modifiers.alt || self.matches.is_empty()) && !self.prompt.is_empty()
                     {
                         let action = picker::ConfirmInput {
-                            secondary: current_modifiers.secondary(),
+                            secondary: current_modifiers.secondary(cx),
                         }
                         .boxed_clone();
                         this.child({
-                            let spawn_oneshot_label = if current_modifiers.secondary() {
-                                t!("Spawn Oneshot Without History")
+                            let spawn_oneshot_label = if current_modifiers.secondary(cx) {
+                                "Spawn Oneshot Without History"
                             } else {
-                                t!("Spawn Oneshot")
+                                "Spawn Oneshot"
                             };
 
                             Button::new("spawn-onehshot", spawn_oneshot_label)
@@ -694,12 +691,12 @@ impl PickerDelegate for TasksModalDelegate {
                                     window.dispatch_action(action.boxed_clone(), cx)
                                 })
                         })
-                    } else if current_modifiers.secondary() {
+                    } else if current_modifiers.secondary(cx) {
                         this.child({
                             let label = if is_recent_selected {
-                                t!("Rerun Without History")
+                                "Rerun Without History"
                             } else {
-                                t!("Spawn Without History")
+                                "Spawn Without History"
                             };
                             Button::new("spawn", label)
                                 .key_binding(KeyBinding::for_action(&menu::SecondaryConfirm, cx))
@@ -709,11 +706,8 @@ impl PickerDelegate for TasksModalDelegate {
                         })
                     } else {
                         this.child({
-                            let run_entry_label = if is_recent_selected {
-                                t!("Rerun")
-                            } else {
-                                t!("Spawn")
-                            };
+                            let run_entry_label =
+                                if is_recent_selected { "Rerun" } else { "Spawn" };
 
                             Button::new("spawn", run_entry_label)
                                 .key_binding(KeyBinding::for_action(&menu::Confirm, cx))
@@ -1059,7 +1053,7 @@ mod tests {
                 LanguageConfig {
                     name: "Test".into(),
                     matcher: (LanguageMatcher {
-                        path_suffixes: vec!["test".to_string()],
+                        path_suffixes: vec!["test".into()],
                         ..LanguageMatcher::default()
                     })
                     .into(),
@@ -1142,7 +1136,7 @@ mod tests {
                     LanguageConfig {
                         name: "TypeScript".into(),
                         matcher: (LanguageMatcher {
-                            path_suffixes: vec!["ts".to_string()],
+                            path_suffixes: vec!["ts".into()],
                             ..LanguageMatcher::default()
                         })
                         .into(),
@@ -1175,7 +1169,7 @@ mod tests {
                     LanguageConfig {
                         name: "Rust".into(),
                         matcher: (LanguageMatcher {
-                            path_suffixes: vec!["rs".to_string()],
+                            path_suffixes: vec!["rs".into()],
                             ..LanguageMatcher::default()
                         })
                         .into(),

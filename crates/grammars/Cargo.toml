@@ -1,7 +1,7 @@
 [package]
 name = "grammars"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 publish = false
 
 [lints]
@@ -9,12 +9,13 @@ workspace = true
 
 [lib]
 path = "src/grammars.rs"
+test = false
+doctest = false
 
 [dependencies]
 anyhow.workspace = true
 language_core.workspace = true
 rust-embed.workspace = true
-toml.workspace = true
 util.workspace = true
 
 tree-sitter = { workspace = true, optional = true }
@@ -34,7 +35,6 @@ tree-sitter-python = { workspace = true, optional = true }
 tree-sitter-regex = { workspace = true, optional = true }
 tree-sitter-rust = { workspace = true, optional = true }
 tree-sitter-typescript = { workspace = true, optional = true }
-tree-sitter-xml = { workspace = true, optional = true }
 tree-sitter-yaml = { workspace = true, optional = true }
 
 [features]
@@ -56,7 +56,6 @@ load-grammars = [
     "tree-sitter-regex",
     "tree-sitter-rust",
     "tree-sitter-typescript",
-    "tree-sitter-xml",
     "tree-sitter-yaml",
 ]
 test-support = ["load-grammars", "tree-sitter/wasm"]

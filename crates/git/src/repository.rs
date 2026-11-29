@@ -3,12 +3,11 @@ use crate::stash::GitStash;
 use crate::status::{
     DiffTreeType, FileStatus, GitStatus, StatusCode, TrackedStatus, TreeDiff, TreeDiffStatus,
 };
-use crate::{
-    Oid, REBASE_APPLY_DIR, REBASE_MERGE_DIR, RunHook, SHA256_HEX_LENGTH, SHORT_SHA_LENGTH,
-};
+use crate::{Oid, RunHook, SHA256_HEX_LENGTH, SHORT_SHA_LENGTH};
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_channel::Sender;
 use collections::HashMap;
+use file_content::{ByteContent, decode_byte_header};
 use futures::channel::oneshot;
 use futures::future::BoxFuture;
 use futures::io::BufWriter;
@@ -352,24 +351,24 @@ impl Worktree {
             .unwrap_or(&self.sha[..self.sha.len().min(SHORT_SHA_LENGTH)])
     }
 
-    pub fn directory_name(&self, name_anchor_path: Option<&Path>) -> String {
+    pub fn directory_name(&self, name_anchor_path: Option<&Path>, path_style: PathStyle) -> String {
         if self.is_main {
             return "main worktree".to_string();
         }
 
-        let dir_name = self
-            .path
-            .file_name()
+        let dir_name = path_style
+            .file_name(&self.path)
             .and_then(|name| name.to_str())
             .unwrap_or(self.display_name());
 
         if let Some(name_anchor_path) = name_anchor_path {
-            let name_anchor_dir = name_anchor_path.file_name().and_then(|name| name.to_str());
+            let name_anchor_dir = path_style
+                .file_name(name_anchor_path)
+                .and_then(|name| name.to_str());
             if name_anchor_dir == Some(dir_name) {
-                if let Some(parent_name) = self
-                    .path
-                    .parent()
-                    .and_then(|parent| parent.file_name())
+                if let Some(parent_name) = path_style
+                    .parent(&self.path)
+                    .and_then(|parent| path_style.file_name(parent))
                     .and_then(|name| name.to_str())
                 {
                     return parent_name.to_string();
@@ -571,8 +570,6 @@ impl CommitDetails {
     }
 }
 
-/// Detects if content is binary by checking for NUL bytes in the first 8000 bytes.
-/// This matches git's binary detection heuristic.
 pub fn is_binary_content(content: &[u8]) -> bool {
     let check_len = content.len().min(8000);
     content[..check_len].contains(&0)
@@ -600,7 +597,8 @@ async fn read_commit_blob<R: smol::io::AsyncBufRead + Unpin>(
     stdout.read_exact(&mut bytes).await?;
     stdout.read_exact(newline).await?;
 
-    let is_binary = is_binary_content(&bytes);
+    let is_binary =
+        is_binary_content(&bytes) || decode_byte_header(&bytes).1 == ByteContent::Binary;
     Ok(LoadedCommitObject {
         content: bytes,
         is_binary,
@@ -663,14 +661,6 @@ pub enum ResetMode {
     /// Reset the branch pointer and index, leave worktree unchanged (this makes it look as though things that were
     /// committed are now unstaged).
     Mixed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MergeOutcome {
-    Completed,
-    AlreadyUpToDate,
-    StoppedOnConflicts,
-    ReadyToCommit,
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -875,28 +865,6 @@ pub trait GitRepository: Send + Sync {
         force: bool,
     ) -> BoxFuture<'_, Result<()>>;
 
-    fn merge(
-        &self,
-        branch: String,
-        env: Arc<HashMap<String, String>>,
-    ) -> BoxFuture<'_, Result<MergeOutcome>>;
-
-    fn cherry_pick(
-        &self,
-        commit: String,
-        env: Arc<HashMap<String, String>>,
-    ) -> BoxFuture<'_, Result<MergeOutcome>>;
-
-    fn abort_merge(&self, env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>>;
-
-    /// `commits` are newest first and must be next to each other on the current branch.
-    fn squash_commits(
-        &self,
-        commits: Vec<String>,
-        message: String,
-        env: Arc<HashMap<String, String>>,
-    ) -> BoxFuture<'_, Result<()>>;
-
     fn worktrees(&self) -> BoxFuture<'_, Result<Vec<Worktree>>>;
 
     /// Returns the creation time of a linked worktree's git metadata
@@ -941,9 +909,14 @@ pub trait GitRepository: Send + Sync {
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>>;
 
+    /// Restores `paths` in the working tree.
+    ///
+    /// With `Some(commit)`, both the index and the working tree are reset to the
+    /// commit's version, discarding staged and unstaged changes. With `None`, only
+    /// the working tree is restored from the index, so staged changes are kept.
     fn checkout_files(
         &self,
-        commit: String,
+        commit: Option<String>,
         paths: Vec<RepoPath>,
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>>;
@@ -1070,7 +1043,7 @@ pub trait GitRepository: Send + Sync {
     fn fetch(
         &self,
         fetch_options: FetchOptions,
-        askpass: AskPassDelegate,
+        askpass: Option<AskPassDelegate>,
         env: Arc<HashMap<String, String>>,
         // This method takes an AsyncApp to ensure it's invoked on the main thread,
         // otherwise git-credentials-manager won't work.
@@ -1099,34 +1072,6 @@ pub trait GitRepository: Send + Sync {
         path_prefixes: &[RepoPath],
     ) -> BoxFuture<'static, Result<crate::status::GitDiffStat>>;
 
-    /// Computes all three diff stats at once so the untracked file scan is
-    /// shared between the worktree-side diffs.
-    fn diff_stats(
-        &self,
-        path_prefixes: &[RepoPath],
-    ) -> BoxFuture<'static, Result<crate::status::GitDiffStats>> {
-        let head_to_worktree = self.diff_stat(DiffStatType::HeadToWorktree, path_prefixes);
-        let head_to_index = self.diff_stat(DiffStatType::HeadToIndex, path_prefixes);
-        let index_to_worktree = self.diff_stat(DiffStatType::IndexToWorktree, path_prefixes);
-        async move {
-            let (head_to_worktree, head_to_index, index_to_worktree) =
-                futures::future::try_join3(head_to_worktree, head_to_index, index_to_worktree)
-                    .await?;
-            Ok(crate::status::GitDiffStats {
-                head_to_worktree,
-                head_to_index,
-                index_to_worktree,
-            })
-        }
-        .boxed()
-    }
-
-    /// Creates a checkpoint for the repository.
-    fn checkpoint(&self) -> BoxFuture<'static, Result<GitRepositoryCheckpoint>>;
-
-    /// Resets to a previously-created checkpoint.
-    fn restore_checkpoint(&self, checkpoint: GitRepositoryCheckpoint) -> BoxFuture<'_, Result<()>>;
-
     /// Creates two detached commits capturing the current staged and unstaged
     /// state without moving any branch. Returns (staged_sha, unstaged_sha).
     fn create_archive_checkpoint(&self) -> BoxFuture<'_, Result<(String, String)>>;
@@ -1140,20 +1085,6 @@ pub trait GitRepository: Send + Sync {
         staged_sha: String,
         unstaged_sha: String,
     ) -> BoxFuture<'_, Result<()>>;
-
-    /// Compares two checkpoints, returning true if they are equal
-    fn compare_checkpoints(
-        &self,
-        left: GitRepositoryCheckpoint,
-        right: GitRepositoryCheckpoint,
-    ) -> BoxFuture<'_, Result<bool>>;
-
-    /// Computes a diff between two checkpoints.
-    fn diff_checkpoints(
-        &self,
-        base_checkpoint: GitRepositoryCheckpoint,
-        target_checkpoint: GitRepositoryCheckpoint,
-    ) -> BoxFuture<'_, Result<String>>;
 
     fn load_commit_template(&self) -> BoxFuture<'_, Result<Option<GitCommitTemplate>>>;
 
@@ -1186,6 +1117,7 @@ pub trait GitRepository: Send + Sync {
 
     fn commit_data_reader(&self) -> Result<CommitDataReader>;
 
+    fn create_ref(&self, ref_name: String, commit: String) -> BoxFuture<'_, Result<()>>;
     fn update_ref(&self, ref_name: String, commit: String) -> BoxFuture<'_, Result<()>>;
 
     fn delete_ref(&self, ref_name: String) -> BoxFuture<'_, Result<()>>;
@@ -1202,7 +1134,7 @@ pub enum DiffType {
     MergeBase { base_ref: SharedString },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub enum DiffStatType {
     HeadToIndex,
     HeadToWorktree,
@@ -1229,13 +1161,13 @@ pub struct RealGitRepository {
     pub system_git_binary_path: Option<PathBuf>,
     pub any_git_binary_path: PathBuf,
     any_git_binary_help_output: Arc<Mutex<Option<SharedString>>>,
-    untracked_diff_stat_cache: Arc<Mutex<UntrackedDiffStatCache>>,
     executor: BackgroundExecutor,
     is_trusted: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
 pub enum RefEdit {
+    Create { ref_name: String, commit: String },
     Update { ref_name: String, commit: String },
     Delete { ref_name: String },
 }
@@ -1243,6 +1175,14 @@ pub enum RefEdit {
 impl RefEdit {
     fn into_args(self) -> Vec<OsString> {
         match self {
+            Self::Create { ref_name, commit } => {
+                vec![
+                    "update-ref".into(),
+                    ref_name.into(),
+                    commit.into(),
+                    "".into(),
+                ]
+            }
             Self::Update { ref_name, commit } => {
                 vec!["update-ref".into(), ref_name.into(), commit.into()]
             }
@@ -1320,7 +1260,6 @@ impl RealGitRepository {
             any_git_binary_path,
             executor,
             any_git_binary_help_output: Arc::new(Mutex::new(None)),
-            untracked_diff_stat_cache: Arc::default(),
             is_trusted: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -1335,77 +1274,6 @@ impl RealGitRepository {
         self.working_directory
             .clone()
             .unwrap_or_else(|| self.git_dir.clone())
-    }
-
-    fn run_merge_command(
-        &self,
-        args: Vec<String>,
-        env: Arc<HashMap<String, String>>,
-    ) -> BoxFuture<'_, Result<MergeOutcome>> {
-        let git = self.git_binary_in_worktree();
-        let git_dir = self.path();
-        self.executor
-            .spawn(async move {
-                let git = git?;
-                anyhow::ensure!(
-                    !operation_in_progress(&git_dir),
-                    "Finish or abort the merge, cherry-pick or rebase in progress first"
-                );
-                anyhow::ensure!(
-                    !has_conflicted_paths(&git).await?,
-                    "Resolve the conflicted files first"
-                );
-                if let [subcommand, commit] = &args[..]
-                    && subcommand == "cherry-pick"
-                    && git
-                        .run(&["merge-base", "--is-ancestor", commit, "HEAD"])
-                        .await
-                        .is_ok()
-                {
-                    bail!("This commit is already on the current branch");
-                }
-                let head_before = git.run(&["rev-parse", "HEAD"]).await.ok();
-
-                let output = git.build_command(&args).envs(env.iter()).output().await?;
-                if output.status.success() {
-                    if operation_in_progress(&git_dir) {
-                        return Ok(MergeOutcome::ReadyToCommit);
-                    }
-                    let head_after = git.run(&["rev-parse", "HEAD"]).await.ok();
-                    return Ok(if head_after == head_before {
-                        MergeOutcome::AlreadyUpToDate
-                    } else {
-                        MergeOutcome::Completed
-                    });
-                }
-                if has_conflicted_paths(&git).await? {
-                    return Ok(MergeOutcome::StoppedOnConflicts);
-                }
-                if operation_in_progress(&git_dir) {
-                    let nothing_staged = git
-                        .run(&["diff", "--cached", "--quiet", "HEAD"])
-                        .await
-                        .is_ok();
-                    if !nothing_staged {
-                        return Ok(MergeOutcome::ReadyToCommit);
-                    }
-                    abort_merge_in_progress(&git, &git_dir, &env).await?;
-                }
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let message = if stderr.trim().is_empty() {
-                    stdout
-                } else {
-                    stderr
-                };
-                let message = message
-                    .lines()
-                    .filter(|line| !line.starts_with("hint:"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                bail!("{}", message.trim())
-            })
-            .boxed()
     }
 
     fn git_binary_in_worktree(&self) -> Result<GitBinary> {
@@ -1454,11 +1322,6 @@ impl RealGitRepository {
         *self.any_git_binary_help_output.lock() = Some(output.clone());
         output
     }
-}
-
-#[derive(Clone, Debug)]
-pub struct GitRepositoryCheckpoint {
-    pub commit_sha: Oid,
 }
 
 #[derive(Debug)]
@@ -1718,7 +1581,7 @@ impl GitRepository for RealGitRepository {
 
     fn checkout_files(
         &self,
-        commit: String,
+        commit: Option<String>,
         paths: Vec<RepoPath>,
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
@@ -1729,8 +1592,12 @@ impl GitRepository for RealGitRepository {
                 return Ok(());
             }
 
+            let mut args = vec!["checkout"];
+            args.extend(commit.as_deref());
+            args.push("--");
+
             let output = git
-                .build_command(&["checkout", &commit, "--"])
+                .build_command(&args)
                 .envs(env.iter())
                 .args(paths.iter().map(|path| path.as_unix_str()))
                 .output()
@@ -2250,8 +2117,40 @@ impl GitRepository for RealGitRepository {
         self.executor
             .spawn(async move {
                 let git = git?;
+                // Use `%gs` (reflog subject), not `%s` (commit subject). See
+                // https://github.com/zed-industries/zed/issues/55234 for further
+                // context.
+                //
+                // A stash is a regular commit object whose tree records the working
+                // directory state. The list of stashes is not an array — it's the
+                // reflog of `refs/stash`, where each reflog entry points at a stash
+                // commit. From git-stash(1):
+                //
+                //     "The latest stash you created is stored in `refs/stash`; older
+                //      stashes are found in the reflog of this reference and can be
+                //      named using the usual reflog syntax."
+                //     -- https://git-scm.com/docs/git-stash (DESCRIPTION)
+                //
+                // `git stash store` is documented as: "Store a given stash created via
+                // `git stash create` ... in the stash ref, updating the stash reflog."
+                // Crucially, it does not rewrite the underlying commit object — it
+                // only adds a reflog entry pointing at the existing commit.
+                //
+                // From git's pretty-format docs:
+                //
+                //     %s    subject
+                //     %gs   reflog subject
+                //
+                //     -- https://git-scm.com/docs/pretty-formats
+                //
+                // So `%s` would return the ORIGINAL message forever, regardless of how
+                // many times the stash gets renamed externally — no amount of cache
+                // invalidation or fs-watching can fix that, because the data we asked
+                // git for genuinely never changes. `%gs` reads the reflog message that
+                // `store -m` actually updates, and matches what `git stash list` shows
+                // by default.
                 let output = git
-                    .build_command(&["stash", "list", "--pretty=format:%gd%x00%H%x00%ct%x00%s"])
+                    .build_command(&["stash", "list", "--pretty=format:%gd%x00%H%x00%ct%x00%gs"])
                     .output()
                     .await?;
                 if output.status.success() {
@@ -2259,7 +2158,7 @@ impl GitRepository for RealGitRepository {
                     stdout.parse()
                 } else {
                     let stderr = String::from_utf8_lossy(&output.stderr);
-                    anyhow::bail!("git status failed: {stderr}");
+                    anyhow::bail!("git stash list failed: {stderr}");
                 }
             })
             .boxed()
@@ -2593,50 +2492,6 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
-    fn merge(
-        &self,
-        branch: String,
-        env: Arc<HashMap<String, String>>,
-    ) -> BoxFuture<'_, Result<MergeOutcome>> {
-        self.run_merge_command(vec!["merge".into(), "--no-edit".into(), branch], env)
-    }
-
-    fn cherry_pick(
-        &self,
-        commit: String,
-        env: Arc<HashMap<String, String>>,
-    ) -> BoxFuture<'_, Result<MergeOutcome>> {
-        self.run_merge_command(vec!["cherry-pick".into(), commit], env)
-    }
-
-    fn abort_merge(&self, env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>> {
-        let git = self.git_binary_in_worktree();
-        let git_dir = self.path();
-        self.executor
-            .spawn(async move {
-                let git = git?;
-                anyhow::ensure!(
-                    abort_merge_in_progress(&git, &git_dir, &env).await?,
-                    "No merge or cherry-pick is in progress"
-                );
-                Ok(())
-            })
-            .boxed()
-    }
-
-    fn squash_commits(
-        &self,
-        commits: Vec<String>,
-        message: String,
-        env: Arc<HashMap<String, String>>,
-    ) -> BoxFuture<'_, Result<()>> {
-        let git = self.git_binary_in_worktree();
-        let git_dir = self.path();
-        self.executor
-            .spawn(async move { squash_commits(&git?, &git_dir, commits, message, &env).await })
-            .boxed()
-    }
-
     fn blame(
         &self,
         path: RepoPath,
@@ -2702,65 +2557,27 @@ impl GitRepository for RealGitRepository {
     ) -> BoxFuture<'static, Result<crate::status::GitDiffStat>> {
         let path_prefixes = path_prefixes.to_vec();
         let git_binary = self.git_binary_in_worktree();
-        let working_directory = self.working_directory();
-        let untracked_diff_stat_cache = self.untracked_diff_stat_cache.clone();
 
         self.executor
             .spawn(async move {
                 let git_binary = git_binary?;
-                let stat = numstat(&git_binary, diff, &path_prefixes).await?;
-                if diff == DiffStatType::HeadToIndex {
-                    return Ok(stat);
+                let mut args: Vec<String> =
+                    vec!["diff".into(), "--numstat".into(), "--no-renames".into()];
+                match diff {
+                    DiffStatType::HeadToIndex => args.extend(["--cached".into(), "HEAD".into()]),
+                    DiffStatType::HeadToWorktree => args.push("HEAD".into()),
+                    DiffStatType::IndexToWorktree => {}
                 }
-                let untracked = untracked_diff_stats(
-                    &git_binary,
-                    &working_directory?,
-                    &path_prefixes,
-                    &untracked_diff_stat_cache,
-                )
-                .await?;
-                Ok(crate::status::merge_untracked_stats(&stat, &untracked))
-            })
-            .boxed()
-    }
-
-    fn diff_stats(
-        &self,
-        path_prefixes: &[RepoPath],
-    ) -> BoxFuture<'static, Result<crate::status::GitDiffStats>> {
-        let path_prefixes = path_prefixes.to_vec();
-        let git_binary = self.git_binary_in_worktree();
-        let working_directory = self.working_directory();
-        let untracked_diff_stat_cache = self.untracked_diff_stat_cache.clone();
-
-        self.executor
-            .spawn(async move {
-                let git_binary = git_binary?;
-                let working_directory = working_directory?;
-                let (head_to_worktree, head_to_index, index_to_worktree, untracked) =
-                    futures::future::try_join4(
-                        numstat(&git_binary, DiffStatType::HeadToWorktree, &path_prefixes),
-                        numstat(&git_binary, DiffStatType::HeadToIndex, &path_prefixes),
-                        numstat(&git_binary, DiffStatType::IndexToWorktree, &path_prefixes),
-                        untracked_diff_stats(
-                            &git_binary,
-                            &working_directory,
-                            &path_prefixes,
-                            &untracked_diff_stat_cache,
-                        ),
-                    )
-                    .await?;
-                Ok(crate::status::GitDiffStats {
-                    head_to_worktree: crate::status::merge_untracked_stats(
-                        &head_to_worktree,
-                        &untracked,
-                    ),
-                    head_to_index,
-                    index_to_worktree: crate::status::merge_untracked_stats(
-                        &index_to_worktree,
-                        &untracked,
-                    ),
-                })
+                if !path_prefixes.is_empty() {
+                    args.push("--".into());
+                    args.extend(
+                        path_prefixes
+                            .iter()
+                            .map(|p| p.as_std_path().to_string_lossy().into_owned()),
+                    );
+                }
+                let output = git_binary.run(&args).await?;
+                Ok(crate::status::parse_numstat(&output))
             })
             .boxed()
     }
@@ -2960,47 +2777,49 @@ impl GitRepository for RealGitRepository {
         message: SharedString,
         name_and_email: Option<(SharedString, SharedString)>,
         options: CommitOptions,
-        ask_pass: AskPassDelegate,
+        askpass: AskPassDelegate,
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
         let git = self.git_binary_in_worktree();
-        let executor = self.executor.clone();
         // Note: Do not spawn this command on the background thread, it might pop open the credential helper
         // which we want to block on.
         async move {
             let git = git?;
-            let mut cmd = git.build_command(&["commit", "--quiet", "-m"]);
-            cmd.envs(env.iter())
-                .arg(&message.to_string())
-                .arg("--cleanup=strip")
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+            git.run_remote_command(Some(askpass), &env, &["commit", "--quiet", "-m"], |cmd| {
+                cmd.arg(&message.to_string())
+                    .arg("--cleanup=strip")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
 
-            if options.amend {
-                cmd.arg("--amend");
-            }
+                if options.amend {
+                    cmd.arg("--amend");
+                }
 
-            if options.signoff {
-                cmd.arg("--signoff");
-            }
+                if options.signoff {
+                    cmd.arg("--signoff");
+                }
 
-            if options.allow_empty {
-                cmd.arg("--allow-empty");
-            }
+                if options.allow_empty {
+                    cmd.arg("--allow-empty");
+                }
 
-            if options.no_verify {
-                cmd.arg("--no-verify");
-            }
+                if options.no_verify {
+                    cmd.arg("--no-verify");
+                }
 
-            if let Some((name, email)) = name_and_email {
-                cmd.arg("--author").arg(&format!("{name} <{email}>"));
-            }
-
-            run_git_command(env, ask_pass, cmd, executor).await?;
+                if let Some((name, email)) = name_and_email {
+                    cmd.arg("--author").arg(&format!("{name} <{email}>"));
+                }
+            })
+            .await?;
 
             Ok(())
         }
         .boxed()
+    }
+
+    fn create_ref(&self, ref_name: String, commit: String) -> BoxFuture<'_, Result<()>> {
+        self.edit_ref(RefEdit::Create { ref_name, commit })
     }
 
     fn update_ref(&self, ref_name: String, commit: String) -> BoxFuture<'_, Result<()>> {
@@ -3028,7 +2847,7 @@ impl GitRepository for RealGitRepository {
         remote_branch_name: String,
         remote_name: String,
         options: Option<PushOptions>,
-        ask_pass: AskPassDelegate,
+        askpass: AskPassDelegate,
         env: Arc<HashMap<String, String>>,
         cx: AsyncApp,
     ) -> BoxFuture<'_, Result<RemoteCommandOutput>> {
@@ -3045,23 +2864,22 @@ impl GitRepository for RealGitRepository {
                 git_binary_path,
                 working_directory,
                 git_directory,
-                executor.clone(),
+                executor,
                 is_trusted,
             );
-            let mut command = git.build_command(&["push"]);
-            command
-                .envs(env.iter())
-                .args(options.map(|option| match option {
-                    PushOptions::SetUpstream => "--set-upstream",
-                    PushOptions::Force => "--force-with-lease",
-                }))
-                .arg(remote_name)
-                .arg(format!("{}:{}", branch_name, remote_branch_name))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-
-            run_git_command(env, ask_pass, command, executor).await
+            git.run_remote_command(Some(askpass), &env, &["push"], |command| {
+                command
+                    .args(options.map(|option| match option {
+                        PushOptions::SetUpstream => "--set-upstream",
+                        PushOptions::Force => "--force-with-lease",
+                    }))
+                    .arg(remote_name)
+                    .arg(format!("{}:{}", branch_name, remote_branch_name))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+            })
+            .await
         }
         .boxed()
     }
@@ -3071,7 +2889,7 @@ impl GitRepository for RealGitRepository {
         branch_name: Option<String>,
         remote_name: String,
         rebase: bool,
-        ask_pass: AskPassDelegate,
+        askpass: AskPassDelegate,
         env: Arc<HashMap<String, String>>,
         cx: AsyncApp,
     ) -> BoxFuture<'_, Result<RemoteCommandOutput>> {
@@ -3088,23 +2906,21 @@ impl GitRepository for RealGitRepository {
                 git_binary_path,
                 working_directory,
                 git_directory,
-                executor.clone(),
+                executor,
                 is_trusted,
             );
-            let mut command = git.build_command(&["pull"]);
-            command.envs(env.iter());
+            git.run_remote_command(Some(askpass), &env, &["pull"], |command| {
+                if rebase {
+                    command.arg("--rebase");
+                }
 
-            if rebase {
-                command.arg("--rebase");
-            }
-
-            command
-                .arg(remote_name)
-                .args(branch_name)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-
-            run_git_command(env, ask_pass, command, executor).await
+                command
+                    .arg(remote_name)
+                    .args(branch_name)
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+            })
+            .await
         }
         .boxed()
     }
@@ -3112,7 +2928,7 @@ impl GitRepository for RealGitRepository {
     fn fetch(
         &self,
         fetch_options: FetchOptions,
-        ask_pass: AskPassDelegate,
+        askpass: Option<AskPassDelegate>,
         env: Arc<HashMap<String, String>>,
         cx: AsyncApp,
     ) -> BoxFuture<'_, Result<RemoteCommandOutput>> {
@@ -3130,16 +2946,13 @@ impl GitRepository for RealGitRepository {
                 git_binary_path,
                 working_directory,
                 git_directory,
-                executor.clone(),
+                executor,
                 is_trusted,
             );
-            let mut command = git.build_command(&["fetch", &remote_name]);
-            command
-                .envs(env.iter())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-
-            run_git_command(env, ask_pass, command, executor).await
+            git.run_remote_command(askpass, &env, &["fetch", &remote_name], |command| {
+                command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            })
+            .await
         }
         .boxed()
     }
@@ -3269,64 +3082,6 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
-    fn checkpoint(&self) -> BoxFuture<'static, Result<GitRepositoryCheckpoint>> {
-        let git = self.git_binary_in_worktree();
-        self.executor
-            .spawn(async move {
-                let mut git = git?.envs(checkpoint_author_envs());
-                git.with_temp_index(async |git| {
-                    let head_sha = git.run(&["rev-parse", "HEAD"]).await.ok();
-
-                    git.run(&["add", "--update"]).await?;
-                    let untracked_files = untracked_files_for_checkpoint(git).await?;
-                    add_files_to_index(git, &untracked_files).await?;
-                    let tree = git.run(&["write-tree"]).await?;
-                    let checkpoint_sha = if let Some(head_sha) = head_sha.as_deref() {
-                        git.run(&["commit-tree", &tree, "-p", head_sha, "-m", "Checkpoint"])
-                            .await?
-                    } else {
-                        git.run(&["commit-tree", &tree, "-m", "Checkpoint"]).await?
-                    };
-
-                    Ok(GitRepositoryCheckpoint {
-                        commit_sha: checkpoint_sha.parse()?,
-                    })
-                })
-                .await
-            })
-            .boxed()
-    }
-
-    fn restore_checkpoint(&self, checkpoint: GitRepositoryCheckpoint) -> BoxFuture<'_, Result<()>> {
-        let git = self.git_binary_in_worktree();
-        self.executor
-            .spawn(async move {
-                let git = git?;
-                git.run(&[
-                    "restore",
-                    "--source",
-                    &checkpoint.commit_sha.to_string(),
-                    "--worktree",
-                    ".",
-                ])
-                .await?;
-
-                // TODO: We don't track binary and large files anymore,
-                //       so the following call would delete them.
-                //       Implement an alternative way to track files added by agent.
-                //
-                // git.with_temp_index(async move |git| {
-                //     git.run(&["read-tree", &checkpoint.commit_sha.to_string()])
-                //         .await?;
-                //     git.run(&["clean", "-d", "--force"]).await
-                // })
-                // .await?;
-
-                Ok(())
-            })
-            .boxed()
-    }
-
     fn create_archive_checkpoint(&self) -> BoxFuture<'_, Result<(String, String)>> {
         let git = self.git_binary_in_worktree();
         self.executor
@@ -3405,61 +3160,6 @@ impl GitRepository for RealGitRepository {
                     .context("failed to restore index from staged commit")?;
 
                 Ok(())
-            })
-            .boxed()
-    }
-
-    fn compare_checkpoints(
-        &self,
-        left: GitRepositoryCheckpoint,
-        right: GitRepositoryCheckpoint,
-    ) -> BoxFuture<'_, Result<bool>> {
-        let git = self.git_binary_in_worktree();
-        self.executor
-            .spawn(async move {
-                let git = git?;
-                let result = git
-                    .run(&[
-                        "diff-tree",
-                        "--quiet",
-                        &left.commit_sha.to_string(),
-                        &right.commit_sha.to_string(),
-                    ])
-                    .await;
-                match result {
-                    Ok(_) => Ok(true),
-                    Err(error) => {
-                        if let Some(GitBinaryCommandError { status, .. }) =
-                            error.downcast_ref::<GitBinaryCommandError>()
-                            && status.code() == Some(1)
-                        {
-                            return Ok(false);
-                        }
-
-                        Err(error)
-                    }
-                }
-            })
-            .boxed()
-    }
-
-    fn diff_checkpoints(
-        &self,
-        base_checkpoint: GitRepositoryCheckpoint,
-        target_checkpoint: GitRepositoryCheckpoint,
-    ) -> BoxFuture<'_, Result<String>> {
-        let git = self.git_binary_in_worktree();
-        self.executor
-            .spawn(async move {
-                let git = git?;
-                git.run(&[
-                    "diff",
-                    "--find-renames",
-                    "--patch",
-                    &base_checkpoint.commit_sha.to_string(),
-                    &target_checkpoint.commit_sha.to_string(),
-                ])
-                .await
             })
             .boxed()
     }
@@ -3591,13 +3291,7 @@ impl GitRepository for RealGitRepository {
 
         async move {
             let log_source_args = log_source.get_args();
-            // A `log.decorate=full` config would otherwise print `refs/heads/...` names.
-            let mut git_log_command = vec![
-                "log",
-                "--decorate=short",
-                GRAPH_COMMIT_FORMAT,
-                log_order.as_arg(),
-            ];
+            let mut git_log_command = vec!["log", GRAPH_COMMIT_FORMAT, log_order.as_arg()];
             git_log_command.extend(log_source_args.iter().map(|arg| arg.as_ref()));
             let mut command = git.build_command(&git_log_command);
             command.stdout(Stdio::piped());
@@ -3965,205 +3659,6 @@ fn parse_initial_graph_output<'a>(
         .collect()
 }
 
-const MAX_UNTRACKED_DIFF_STAT_FILE_SIZE: u64 = 2 * 1024 * 1024;
-const MAX_UNTRACKED_DIFF_STAT_FILES_READ_PER_SCAN: usize = 1000;
-const MAX_UNTRACKED_DIFF_STAT_BYTES_READ_PER_SCAN: u64 = 32 * 1024 * 1024;
-const BINARY_CHECK_LENGTH: usize = 8000;
-
-#[derive(Default)]
-struct UntrackedDiffStatCache {
-    entries: HashMap<RepoPath, CachedUntrackedDiffStat>,
-}
-
-#[derive(Clone, Copy)]
-struct CachedUntrackedDiffStat {
-    modified_at: SystemTime,
-    size: u64,
-    diff_stat: Option<crate::status::DiffStat>,
-}
-
-struct UntrackedDiffStatBudget {
-    files: usize,
-    bytes: u64,
-}
-
-impl UntrackedDiffStatBudget {
-    fn per_scan() -> Self {
-        Self {
-            files: MAX_UNTRACKED_DIFF_STAT_FILES_READ_PER_SCAN,
-            bytes: MAX_UNTRACKED_DIFF_STAT_BYTES_READ_PER_SCAN,
-        }
-    }
-
-    fn try_spend(&mut self, file_size: u64) -> bool {
-        if self.files == 0 || self.bytes < file_size {
-            return false;
-        }
-        self.files -= 1;
-        self.bytes -= file_size;
-        true
-    }
-}
-
-async fn numstat(
-    git_binary: &GitBinary,
-    diff: DiffStatType,
-    path_prefixes: &[RepoPath],
-) -> Result<crate::status::GitDiffStat> {
-    let mut args: Vec<String> = vec![
-        "diff".into(),
-        "--numstat".into(),
-        "--no-renames".into(),
-        "-z".into(),
-    ];
-    match diff {
-        DiffStatType::HeadToIndex => args.extend(["--cached".into(), "HEAD".into()]),
-        DiffStatType::HeadToWorktree => args.push("HEAD".into()),
-        DiffStatType::IndexToWorktree => {}
-    }
-    if !path_prefixes.is_empty() {
-        args.push("--".into());
-        args.extend(
-            path_prefixes
-                .iter()
-                .map(|path| path.as_std_path().to_string_lossy().into_owned()),
-        );
-    }
-    let output = git_binary.run_lossy(&args).await?;
-    Ok(crate::status::parse_numstat(&output))
-}
-
-/// `git diff` never reports untracked files, so worktree-side diffs list
-/// them separately and count their lines as added.
-async fn untracked_diff_stats(
-    git_binary: &GitBinary,
-    working_directory: &Path,
-    path_prefixes: &[RepoPath],
-    cache: &Mutex<UntrackedDiffStatCache>,
-) -> Result<Vec<(RepoPath, crate::status::DiffStat)>> {
-    let mut args: Vec<String> = vec![
-        "ls-files".into(),
-        "--others".into(),
-        "--exclude-standard".into(),
-        "-z".into(),
-    ];
-    if !path_prefixes.is_empty() {
-        args.push("--".into());
-        args.extend(
-            path_prefixes
-                .iter()
-                .map(|path| path.as_std_path().to_string_lossy().into_owned()),
-        );
-    }
-    let output = git_binary.run_lossy(&args).await?;
-    let mut budget = UntrackedDiffStatBudget::per_scan();
-    let mut listed_paths = HashSet::new();
-    let mut entries = Vec::new();
-    for path in output.split('\0').filter(|path| !path.is_empty()) {
-        let Ok(repo_path) = RepoPath::new(path) else {
-            continue;
-        };
-        let absolute_path = working_directory.join(repo_path.as_std_path());
-        match untracked_file_diff_stat(&repo_path, &absolute_path, cache, &mut budget).await {
-            Ok(Some(stat)) => entries.push((repo_path.clone(), stat)),
-            Ok(None) => {}
-            Err(error) => log::debug!("failed to read untracked file {absolute_path:?}: {error:#}"),
-        }
-        listed_paths.insert(repo_path);
-    }
-    cache.lock().entries.retain(|path, _| {
-        let was_scanned =
-            path_prefixes.is_empty() || path_prefixes.iter().any(|prefix| path.starts_with(prefix));
-        !was_scanned || listed_paths.contains(path)
-    });
-    entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-    entries.dedup_by(|(a, _), (b, _)| a == b);
-    Ok(entries)
-}
-
-/// Returns `None` for anything `git diff --numstat` would report no line
-/// counts for: directories, binary files, and files too large to be worth
-/// scanning on every refresh. Git stores a symlink as a blob holding the
-/// target path, so numstat reports one added line for it regardless of the
-/// target. Also returns `None` for a changed file once `budget` is spent; a
-/// later scan counts it.
-async fn untracked_file_diff_stat(
-    repo_path: &RepoPath,
-    absolute_path: &Path,
-    cache: &Mutex<UntrackedDiffStatCache>,
-    budget: &mut UntrackedDiffStatBudget,
-) -> Result<Option<crate::status::DiffStat>> {
-    let metadata = smol::fs::symlink_metadata(absolute_path).await?;
-    if metadata.is_symlink() {
-        return Ok(Some(crate::status::DiffStat {
-            added: 1,
-            deleted: 0,
-        }));
-    }
-    if !metadata.is_file() || metadata.len() > MAX_UNTRACKED_DIFF_STAT_FILE_SIZE {
-        return Ok(None);
-    }
-    let size = metadata.len();
-    let modified_at = metadata.modified().ok();
-    let cached = cache.lock().entries.get(repo_path).copied();
-    if let Some(cached) = cached
-        && Some(cached.modified_at) == modified_at
-        && cached.size == size
-    {
-        return Ok(cached.diff_stat);
-    }
-    if !budget.try_spend(size) {
-        return Ok(None);
-    }
-    let diff_stat = count_untracked_file_lines(absolute_path).await?;
-    if let Some(modified_at) = modified_at {
-        cache.lock().entries.insert(
-            repo_path.clone(),
-            CachedUntrackedDiffStat {
-                modified_at,
-                size,
-                diff_stat,
-            },
-        );
-    }
-    Ok(diff_stat)
-}
-
-async fn count_untracked_file_lines(path: &Path) -> Result<Option<crate::status::DiffStat>> {
-    let mut file = smol::fs::File::open(path).await?;
-    let mut buffer = [0u8; 8192];
-    let mut bytes_checked_for_binary = 0;
-    let mut newline_count: u64 = 0;
-    let mut last_byte = None;
-    loop {
-        let bytes_read = file.read(&mut buffer).await?;
-        if bytes_read == 0 {
-            break;
-        }
-        let Some(chunk) = buffer.get(..bytes_read) else {
-            break;
-        };
-        let binary_check_length = BINARY_CHECK_LENGTH.saturating_sub(bytes_checked_for_binary);
-        if chunk
-            .iter()
-            .take(binary_check_length)
-            .any(|&byte| byte == 0)
-        {
-            return Ok(None);
-        }
-        bytes_checked_for_binary += bytes_read;
-        newline_count += chunk.iter().filter(|&&byte| byte == b'\n').count() as u64;
-        last_byte = chunk.last().copied();
-    }
-    if last_byte.is_some_and(|byte| byte != b'\n') {
-        newline_count += 1;
-    }
-    Ok(Some(crate::status::DiffStat {
-        added: newline_count.min(u32::MAX as u64) as u32,
-        deleted: 0,
-    }))
-}
-
 fn git_status_args(path_prefixes: &[RepoPath]) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("status"),
@@ -4181,111 +3676,6 @@ fn git_status_args(path_prefixes: &[RepoPath]) -> Vec<OsString> {
         }
     }));
     args
-}
-
-/// Lists untracked files that should be included in a checkpoint, skipping
-/// commonly ignored file types and files over 2MB.
-async fn untracked_files_for_checkpoint(git: &GitBinary) -> Result<Vec<String>> {
-    const MAX_SIZE: u64 = 2 * 1024 * 1024; // 2 MB
-
-    // The extra checkpoint excludes are passed ad hoc via --exclude-from
-    // rather than by mutating .git/info/exclude, whose writes would trigger a
-    // rescan of the repository. The scratch file is placed directly in the
-    // .git directory with a .tmp extension so that the worktree scanner
-    // filters out the events it generates.
-    let excludes_file_path = git
-        .git_directory
-        .join(format!("checkpoint-excludes-{}.tmp", Uuid::new_v4()));
-
-    let delete_excludes_file = util::defer({
-        let excludes_file_path = excludes_file_path.clone();
-        let executor = git.executor.clone();
-        move || {
-            executor
-                .spawn(async move {
-                    smol::fs::remove_file(excludes_file_path).await.log_err();
-                })
-                .detach();
-        }
-    });
-
-    smol::fs::write(&excludes_file_path, include_str!("./checkpoint.gitignore")).await?;
-
-    let mut exclude_from_arg = OsString::from("--exclude-from=");
-    exclude_from_arg.push(&excludes_file_path);
-    let output = git
-        .run(&[
-            OsStr::new("ls-files"),
-            OsStr::new("--others"),
-            OsStr::new("--exclude-standard"),
-            OsStr::new("-z"),
-            exclude_from_arg.as_os_str(),
-        ])
-        .await;
-
-    smol::fs::remove_file(&excludes_file_path).await.ok();
-    delete_excludes_file.abort();
-    let output = output?;
-
-    let working_directory = git.working_directory.clone();
-    let size_checks = output
-        .split('\0')
-        .filter(|path| !path.is_empty())
-        .map(|path| {
-            let full_path = working_directory.join(path);
-            let path = path.to_string();
-            smol::spawn(async move {
-                match smol::fs::metadata(&full_path).await {
-                    Ok(metadata) if metadata.is_file() && metadata.len() >= MAX_SIZE => None,
-                    _ => Some(path),
-                }
-            })
-        })
-        .collect::<Vec<_>>();
-
-    let untracked_files = futures::future::join_all(size_checks)
-        .await
-        .into_iter()
-        .flatten()
-        .collect();
-    Ok(untracked_files)
-}
-
-async fn add_files_to_index(git: &GitBinary, files: &[String]) -> Result<()> {
-    if files.is_empty() {
-        return Ok(());
-    }
-
-    let mut process = git
-        .build_command(&["update-index", "--add", "-z", "--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-
-    let mut stdin = BufWriter::new(
-        process
-            .stdin
-            .take()
-            .context("no stdin for git update-index subprocess")?,
-    );
-    for file in files {
-        stdin.write_all(file.as_bytes()).await?;
-        stdin.write_all(b"\0").await?;
-    }
-    stdin.flush().await?;
-    drop(stdin);
-
-    let output = process.output().await?;
-    anyhow::ensure!(
-        output.status.success(),
-        GitBinaryCommandError {
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            status: output.status,
-        }
-    );
-    Ok(())
 }
 
 pub(crate) struct GitBinary {
@@ -4377,22 +3767,6 @@ impl GitBinary {
     where
         S: AsRef<OsStr>,
     {
-        Ok(String::from_utf8(self.run_bytes(args).await?)?)
-    }
-
-    /// Like `run_raw`, but non-UTF-8 bytes (possible in `-z` path output) are
-    /// replaced instead of failing the whole command.
-    pub async fn run_lossy<S>(&self, args: &[S]) -> Result<String>
-    where
-        S: AsRef<OsStr>,
-    {
-        Ok(String::from_utf8_lossy(&self.run_bytes(args).await?).into_owned())
-    }
-
-    async fn run_bytes<S>(&self, args: &[S]) -> Result<Vec<u8>>
-    where
-        S: AsRef<OsStr>,
-    {
         let mut command = self.build_command(args);
         let output = command.output().await?;
         anyhow::ensure!(
@@ -4403,11 +3777,23 @@ impl GitBinary {
                 status: output.status,
             }
         );
-        Ok(output.stdout)
+        Ok(String::from_utf8(output.stdout)?)
     }
 
     #[allow(clippy::disallowed_methods)]
     pub(crate) fn build_command<S>(&self, args: &[S]) -> util::command::Command
+    where
+        S: AsRef<OsStr>,
+    {
+        self.build_command_with_config(&[], args)
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn build_command_with_config<S>(
+        &self,
+        config: &[(&str, &str)],
+        args: &[S],
+    ) -> util::command::Command
     where
         S: AsRef<OsStr>,
     {
@@ -4427,6 +3813,9 @@ impl GitBinary {
             command.args(["-c", "credential.helper="]);
             command.args(["-c", "protocol.ext.allow=never"]);
             command.args(["-c", "diff.external="]);
+        }
+        for (key, value) in config {
+            command.args(["-c", &format!("{key}={value}")]);
         }
         // If the `diff` command is being used, we'll want to add the
         // `--no-ext-diff` flag when working on an untrusted repository,
@@ -4450,252 +3839,103 @@ impl GitBinary {
         command.envs(&self.envs);
         command
     }
-}
 
-#[derive(Error, Debug)]
-#[error("Git command failed:\n{stdout}{stderr}\n")]
-struct GitBinaryCommandError {
-    stdout: String,
-    stderr: String,
-    status: ExitStatus,
-}
-
-async fn has_conflicted_paths(git: &GitBinary) -> Result<bool> {
-    let paths = git.run(&["diff", "--name-only", "--diff-filter=U"]).await?;
-    Ok(!paths.is_empty())
-}
-
-fn operation_in_progress(git_dir: &Path) -> bool {
-    [
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "sequencer",
-        REBASE_MERGE_DIR,
-        REBASE_APPLY_DIR,
-    ]
-    .iter()
-    .any(|name| git_dir.join(name).exists())
-}
-
-async fn squash_commits(
-    git: &GitBinary,
-    git_dir: &Path,
-    commits: Vec<String>,
-    message: String,
-    env: &HashMap<String, String>,
-) -> Result<()> {
-    anyhow::ensure!(commits.len() >= 2, "Select at least two commits to squash");
-    let message = message.trim().to_string();
-    anyhow::ensure!(!message.is_empty(), "The commit message can't be empty");
-    anyhow::ensure!(
-        !operation_in_progress(git_dir),
-        "Finish or abort the merge, cherry-pick or rebase in progress first"
-    );
-
-    let mut selected = Vec::with_capacity(commits.len());
-    for commit in commits.iter().rev() {
-        selected.push(
-            git.run(&["rev-parse", "--verify", &format!("{commit}^{{commit}}")])
-                .await?,
-        );
-    }
-    let oldest = &selected[0];
-
-    let pushed_to = git
-        .run(&[
-            "for-each-ref",
-            "--contains",
-            oldest,
-            "--format=%(refname:short)",
-            "refs/remotes",
-        ])
-        .await?;
-    if let Some(remote_branch) = pushed_to.lines().next() {
-        bail!(
-            "These commits are already on {remote_branch}. Squashing them would need a force push."
-        );
-    }
-
-    let oldest_parents = git
-        .run(&["rev-list", "--parents", "-n", "1", oldest])
-        .await?;
-    let oldest_parents = oldest_parents
-        .split_whitespace()
-        .skip(1)
-        .collect::<Vec<_>>();
-    let base = match oldest_parents[..] {
-        [] if git.run(&["rev-parse", "--is-shallow-repository"]).await? == "true" => {
-            bail!(
-                "This clone doesn't have the full history. Fetch it first to squash these commits."
-            )
-        }
-        [] => None,
-        [parent] => Some(parent.to_string()),
-        _ => bail!("Merge commits can't be squashed"),
-    };
-    let range = match &base {
-        Some(base) => format!("{base}..HEAD"),
-        None => "HEAD".to_string(),
-    };
-    let mut chain = Vec::new();
-    let mut expected_parent = base.clone();
-    for line in git
-        .run(&["rev-list", "--parents", "--reverse", &range])
-        .await?
-        .lines()
+    /// Git, credential helpers, and SSH have separate prompting mechanisms, so
+    /// omitting an askpass delegate must configure more than Zed's prompt path.
+    async fn run_remote_command<S>(
+        &self,
+        askpass: Option<AskPassDelegate>,
+        env: &HashMap<String, String>,
+        args: &[S],
+        configure: impl FnOnce(&mut util::command::Command),
+    ) -> Result<RemoteCommandOutput>
+    where
+        S: AsRef<OsStr>,
     {
-        let mut shas = line.split_whitespace().map(str::to_string);
-        let Some(sha) = shas.next() else {
-            continue;
+        let mut config = Vec::new();
+        if askpass.is_none() {
+            // Narrower than clearing `credential.helper`, which would also disable
+            // helpers that answer from a keychain without prompting — exactly what
+            // makes an unattended fetch useful. Only prompting is forbidden, and
+            // this covers git's own prompt as well as helpers that honor it.
+            config.push(("credential.interactive", "false"));
+            // Auto-maintenance can repack the entire repository, far outweighing
+            // the fetch that triggered it. A background caller should not start
+            // that work on the user's behalf.
+            config.push(("gc.auto", "0"));
+            config.push(("core.askPass", ""));
+        }
+
+        let mut command = self.build_command_with_config(&config, args);
+        command.envs(env.iter());
+        configure(&mut command);
+
+        match askpass {
+            Some(delegate) => self.run_with_askpass(delegate, env, command).await,
+            None => {
+                // These are set after the project environment has been applied
+                // above, so that environment cannot override them.
+                command.env("GIT_TERMINAL_PROMPT", "0");
+                // `credential.interactive` says nothing about ssh, which prompts
+                // for key passphrases and host key confirmation on its own. Batch
+                // mode is composed onto the ssh command git would use anyway
+                // rather than replacing it, so a custom `core.sshCommand` keeps
+                // working.
+                if let Some(ssh_command) = self.batch_mode_ssh_command(env).await {
+                    command.env("GIT_SSH_COMMAND", ssh_command);
+                }
+                // Neither of these should be able to route back to a prompt via a
+                // value inherited from the environment Zed was launched with.
+                command.env_remove("GIT_ASKPASS");
+                command.env_remove("SSH_ASKPASS");
+                remote_command_output(command.output().await?)
+            }
+        }
+    }
+
+    /// The ssh command git should use for background work, if one can be
+    /// composed. See [`compose_batch_mode_ssh_command`].
+    async fn batch_mode_ssh_command(&self, env: &HashMap<String, String>) -> Option<String> {
+        // Same precedence the spawned command ends up with: the project
+        // environment is applied over `self.envs`, and both over the environment
+        // Zed itself was launched with, which the child inherits.
+        let inherited = |key: &str| {
+            env.get(key)
+                .or_else(|| self.envs.get(key))
+                .cloned()
+                .or_else(|| std::env::var(key).ok())
         };
-        let parents = shas.collect::<Vec<_>>();
-        anyhow::ensure!(
-            parents.len() <= 1,
-            "There's a merge commit after these commits, so they can't be squashed"
-        );
-        anyhow::ensure!(
-            parents.first() == expected_parent.as_ref(),
-            "Only commits on the current branch can be squashed"
-        );
-        expected_parent = Some(sha.clone());
-        chain.push(sha);
-    }
-    anyhow::ensure!(
-        chain.starts_with(&selected),
-        "Only commits next to each other on the current branch can be squashed"
-    );
-
-    let head = chain.last().context("The current branch has no commits")?;
-    let sign = git
-        .run(&["config", "--bool", "commit.gpgsign"])
-        .await
-        .is_ok_and(|value| value == "true");
-    let mut new_head = commit_tree(
-        git,
-        env,
-        &selected[selected.len() - 1],
-        base.as_deref(),
-        oldest,
-        &message,
-        sign,
-    )
-    .await?;
-    for commit in &chain[selected.len()..] {
-        let message = git.run_raw(&["log", "-1", "--format=%B", commit]).await?;
-        new_head = commit_tree(
-            git,
-            env,
-            commit,
-            Some(&new_head),
-            commit,
-            message.trim_end(),
-            sign,
+        let ssh_command_env = inherited("GIT_SSH_COMMAND");
+        let core_ssh_command = if ssh_command_env.is_some() {
+            None
+        } else if self.is_trusted {
+            // Absent from config, git exits non-zero rather than printing nothing.
+            self.run(&["config", "--get", "core.sshCommand"]).await.ok()
+        } else {
+            // Pinned by `build_command`. Reading the repository's own value back
+            // here would hand it to git through an environment variable that
+            // outranks the pin.
+            Some("ssh".to_string())
+        };
+        compose_batch_mode_ssh_command(
+            ssh_command_env.as_deref(),
+            core_ssh_command.as_deref(),
+            inherited("GIT_SSH").as_deref(),
         )
-        .await?;
     }
-    git.run(&[
-        "update-ref",
-        "-m",
-        &format!("squash: combine {} commits", selected.len()),
-        "HEAD",
-        &new_head,
-        head,
-    ])
-    .await?;
-    Ok(())
-}
 
-async fn commit_tree(
-    git: &GitBinary,
-    env: &HashMap<String, String>,
-    files_from: &str,
-    parent: Option<&str>,
-    author_from: &str,
-    message: &str,
-    sign: bool,
-) -> Result<String> {
-    let author = git
-        .run(&[
-            "log",
-            "-1",
-            "--format=%an%x00%ae%x00%ad",
-            "--date=raw",
-            author_from,
-        ])
-        .await?;
-    let [name, email, date] = author.split('\0').collect::<Vec<_>>()[..] else {
-        bail!("Couldn't read the author of {author_from}");
-    };
-    let mut args = vec!["commit-tree".to_string(), format!("{files_from}^{{tree}}")];
-    if let Some(parent) = parent {
-        args.extend(["-p".to_string(), parent.to_string()]);
-    }
-    if sign {
-        args.push("-S".to_string());
-    }
-    args.extend(["-m".to_string(), message.to_string()]);
-    let output = git
-        .build_command(&args)
-        .envs(env.iter())
-        .env("GIT_AUTHOR_NAME", name)
-        .env("GIT_AUTHOR_EMAIL", email)
-        .env("GIT_AUTHOR_DATE", date)
-        .output()
-        .await?;
-    anyhow::ensure!(
-        output.status.success(),
-        "Failed to write the squashed commit:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
+    async fn run_with_askpass(
+        &self,
+        delegate: AskPassDelegate,
+        env: &HashMap<String, String>,
+        mut command: util::command::Command,
+    ) -> Result<RemoteCommandOutput> {
+        if env.contains_key("GIT_ASKPASS") {
+            let git_process = command.spawn()?;
+            return remote_command_output(git_process.output().await?);
+        }
 
-async fn abort_merge_in_progress(
-    git: &GitBinary,
-    git_dir: &Path,
-    env: &HashMap<String, String>,
-) -> Result<bool> {
-    let subcommand = if git_dir.join("MERGE_HEAD").exists() {
-        "merge"
-    } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
-        "cherry-pick"
-    } else {
-        return Ok(false);
-    };
-    let output = git
-        .build_command(&[subcommand, "--abort"])
-        .envs(env.iter())
-        .output()
-        .await?;
-    anyhow::ensure!(
-        output.status.success(),
-        "Failed to abort {subcommand}:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(true)
-}
-
-async fn run_git_command(
-    env: Arc<HashMap<String, String>>,
-    ask_pass: AskPassDelegate,
-    mut command: util::command::Command,
-    executor: BackgroundExecutor,
-) -> Result<RemoteCommandOutput> {
-    if env.contains_key("GIT_ASKPASS") {
-        let git_process = command.spawn()?;
-        let output = git_process.output().await?;
-        anyhow::ensure!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(RemoteCommandOutput {
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        })
-    } else {
-        let ask_pass = AskPassSession::new(executor, ask_pass).await?;
+        let ask_pass = AskPassSession::new(self.executor.clone(), delegate).await?;
         command
             .env("GIT_ASKPASS", ask_pass.script_path())
             .env("SSH_ASKPASS", ask_pass.script_path())
@@ -4716,6 +3956,51 @@ async fn run_git_command(
 
         run_askpass_command(ask_pass, git_process).await
     }
+}
+
+/// Composes batch mode onto the ssh command git would otherwise pick, or returns
+/// `None` when the only thing configured is the deprecated `GIT_SSH`.
+///
+/// git resolves its ssh command as `GIT_SSH_COMMAND`, then `core.sshCommand`,
+/// then `GIT_SSH`, then plain `ssh`. Setting `GIT_SSH_COMMAND` therefore silently
+/// replaces a `GIT_SSH` program (e.g. plink on Windows), and since `GIT_SSH` names
+/// a bare program rather than a shell command there is nothing to compose onto.
+/// Those setups are left alone and keep whatever prompting behavior they have.
+fn compose_batch_mode_ssh_command(
+    ssh_command_env: Option<&str>,
+    core_ssh_command: Option<&str>,
+    git_ssh_env: Option<&str>,
+) -> Option<String> {
+    let configured = ssh_command_env
+        .or(core_ssh_command)
+        .map(str::trim)
+        .filter(|command| !command.is_empty());
+    let base = match configured {
+        Some(configured) => configured,
+        None if git_ssh_env.is_some_and(|program| !program.trim().is_empty()) => return None,
+        None => "ssh",
+    };
+    Some(format!("{base} -o BatchMode=yes"))
+}
+
+fn remote_command_output(output: Output) -> Result<RemoteCommandOutput> {
+    anyhow::ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(RemoteCommandOutput {
+        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+    })
+}
+
+#[derive(Error, Debug)]
+#[error("Git command failed:\n{stdout}{stderr}\n")]
+struct GitBinaryCommandError {
+    stdout: String,
+    stderr: String,
+    status: ExitStatus,
 }
 
 async fn run_askpass_command(
@@ -4923,9 +4208,9 @@ fn parse_upstream_track(upstream_track: &str) -> Result<UpstreamTracking> {
 
 fn checkpoint_author_envs() -> HashMap<String, String> {
     HashMap::from_iter([
-        ("GIT_AUTHOR_NAME".to_string(), "Aaykra".to_string()),
+        ("GIT_AUTHOR_NAME".to_string(), "Zed".to_string()),
         ("GIT_AUTHOR_EMAIL".to_string(), "hi@zed.dev".to_string()),
-        ("GIT_COMMITTER_NAME".to_string(), "Aaykra".to_string()),
+        ("GIT_COMMITTER_NAME".to_string(), "Zed".to_string()),
         ("GIT_COMMITTER_EMAIL".to_string(), "hi@zed.dev".to_string()),
     ])
 }
@@ -4939,6 +4224,18 @@ mod tests {
 
     use super::*;
     use gpui::TestAppContext;
+
+    #[test]
+    fn test_create_ref_requires_ref_to_not_exist() {
+        assert_eq!(
+            RefEdit::Create {
+                ref_name: "refs/tags/v1.0.0".to_string(),
+                commit: "abcdef".to_string(),
+            }
+            .into_args(),
+            ["update-ref", "refs/tags/v1.0.0", "abcdef", ""].map(OsString::from)
+        );
+    }
 
     #[test]
     fn test_commit_hash_search_query_accepts_sha1_and_sha256_hashes() {
@@ -5070,174 +4367,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_untracked_file_diff_stat() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = Mutex::new(UntrackedDiffStatCache::default());
-        let stat = |name: &str| {
-            smol::block_on(untracked_file_diff_stat(
-                &repo_path(name),
-                &dir.path().join(name),
-                &cache,
-                &mut UntrackedDiffStatBudget::per_scan(),
-            ))
-        };
-        let lines = |added| Some(crate::status::DiffStat { added, deleted: 0 });
-
-        fs::write(dir.path().join("no_newline.txt"), "bb").unwrap();
-        fs::write(dir.path().join("newline.txt"), "a\nb\n").unwrap();
-        fs::write(dir.path().join("empty.txt"), "").unwrap();
-        fs::write(dir.path().join("binary.dat"), b"a\0b\n").unwrap();
-        let mut late_nul = vec![b'\n'; BINARY_CHECK_LENGTH];
-        late_nul.push(0);
-        fs::write(dir.path().join("late_nul.txt"), &late_nul).unwrap();
-        fs::write(
-            dir.path().join("large.txt"),
-            vec![b'\n'; MAX_UNTRACKED_DIFF_STAT_FILE_SIZE as usize + 1],
-        )
-        .unwrap();
-        fs::create_dir(dir.path().join("subdir")).unwrap();
-
-        assert_eq!(stat("no_newline.txt").unwrap(), lines(1));
-        assert_eq!(stat("newline.txt").unwrap(), lines(2));
-        assert_eq!(stat("empty.txt").unwrap(), lines(0));
-        assert_eq!(stat("binary.dat").unwrap(), None);
-        assert_eq!(
-            stat("late_nul.txt").unwrap(),
-            lines(BINARY_CHECK_LENGTH as u32 + 1)
-        );
-        assert_eq!(stat("large.txt").unwrap(), None);
-        assert_eq!(stat("subdir").unwrap(), None);
-        assert!(stat("missing.txt").is_err());
-
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink("newline.txt", dir.path().join("link")).unwrap();
-            std::os::unix::fs::symlink("missing", dir.path().join("dangling")).unwrap();
-            std::os::unix::fs::symlink("subdir", dir.path().join("dir_link")).unwrap();
-            assert_eq!(stat("link").unwrap(), lines(1));
-            assert_eq!(stat("dangling").unwrap(), lines(1));
-            assert_eq!(stat("dir_link").unwrap(), lines(1));
-        }
-    }
-
-    #[test]
-    fn test_untracked_file_diff_stat_cache_and_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = Mutex::new(UntrackedDiffStatCache::default());
-        let stat = |name: &str, budget: &mut UntrackedDiffStatBudget| {
-            smol::block_on(untracked_file_diff_stat(
-                &repo_path(name),
-                &dir.path().join(name),
-                &cache,
-                budget,
-            ))
-            .unwrap()
-        };
-        let lines = |added| Some(crate::status::DiffStat { added, deleted: 0 });
-        let mut budget = UntrackedDiffStatBudget { files: 2, bytes: 6 };
-
-        fs::write(dir.path().join("first.txt"), "a\nb\n").unwrap();
-        fs::write(dir.path().join("second.txt"), "a\n").unwrap();
-        fs::write(dir.path().join("third.txt"), "a\n").unwrap();
-        fs::write(dir.path().join("binary.dat"), b"a\0b\n").unwrap();
-
-        assert_eq!(stat("first.txt", &mut budget), lines(2));
-        assert_eq!(budget.files, 1);
-        assert_eq!(budget.bytes, 2);
-
-        cache
-            .lock()
-            .entries
-            .get_mut(&repo_path("first.txt"))
-            .unwrap()
-            .diff_stat = lines(99);
-        assert_eq!(stat("first.txt", &mut budget), lines(99));
-        assert_eq!(budget.files, 1);
-        assert_eq!(budget.bytes, 2);
-
-        assert_eq!(stat("binary.dat", &mut budget), None);
-        assert!(!cache.lock().entries.contains_key(&repo_path("binary.dat")));
-        assert_eq!(budget.bytes, 2);
-
-        assert_eq!(stat("second.txt", &mut budget), lines(1));
-        assert_eq!(budget.files, 0);
-        assert_eq!(stat("third.txt", &mut budget), None);
-        assert!(!cache.lock().entries.contains_key(&repo_path("third.txt")));
-        assert_eq!(stat("second.txt", &mut budget), lines(1));
-
-        let mut budget = UntrackedDiffStatBudget::per_scan();
-        assert_eq!(stat("third.txt", &mut budget), lines(1));
-        assert_eq!(stat("binary.dat", &mut budget), None);
-        assert!(cache.lock().entries.contains_key(&repo_path("binary.dat")));
-
-        fs::write(dir.path().join("first.txt"), "a\nb\nc\n").unwrap();
-        assert_eq!(stat("first.txt", &mut budget), lines(3));
-    }
-
-    #[gpui::test]
-    async fn test_diff_stats_caches_untracked_files(cx: &mut TestAppContext) {
-        disable_git_global_config();
-        cx.executor().allow_parking();
-
-        let repo_dir = tempfile::tempdir().unwrap();
-        git_init_repo(repo_dir.path());
-        fs::write(repo_dir.path().join("tracked.txt"), "base\n").unwrap();
-        git_command(repo_dir.path(), ["add", "tracked.txt"]);
-        git_command(repo_dir.path(), ["commit", "-m", "base"]);
-        fs::write(repo_dir.path().join("new.txt"), "a\nb\n").unwrap();
-        fs::create_dir(repo_dir.path().join("dir")).unwrap();
-        fs::write(repo_dir.path().join("dir/other.txt"), "a\n").unwrap();
-
-        let repository = RealGitRepository::new(
-            &repo_dir.path().join(".git"),
-            None,
-            Some("git".into()),
-            cx.executor(),
-        )
-        .unwrap();
-        let untracked_stats = |stats: crate::status::GitDiffStats| {
-            stats
-                .head_to_worktree
-                .entries
-                .iter()
-                .map(|(path, stat)| (path.as_unix_str().to_string(), stat.added))
-                .collect::<Vec<_>>()
-        };
-        let cached_paths = |repository: &RealGitRepository| {
-            let mut paths = repository
-                .untracked_diff_stat_cache
-                .lock()
-                .entries
-                .keys()
-                .map(|path| path.as_unix_str().to_string())
-                .collect::<Vec<_>>();
-            paths.sort();
-            paths
-        };
-
-        assert_eq!(
-            untracked_stats(repository.diff_stats(&[]).await.unwrap()),
-            [("dir/other.txt".to_string(), 1), ("new.txt".to_string(), 2)]
-        );
-        assert_eq!(cached_paths(&repository), ["dir/other.txt", "new.txt"]);
-
-        fs::remove_file(repo_dir.path().join("dir/other.txt")).unwrap();
-        fs::write(repo_dir.path().join("new.txt"), "a\nb\nc\n").unwrap();
-        assert!(
-            untracked_stats(repository.diff_stats(&[repo_path("dir")]).await.unwrap()).is_empty()
-        );
-        assert_eq!(cached_paths(&repository), ["new.txt"]);
-
-        assert_eq!(
-            untracked_stats(repository.diff_stats(&[]).await.unwrap()),
-            [("new.txt".to_string(), 3)]
-        );
-        git_command(repo_dir.path(), ["add", "new.txt"]);
-        repository.diff_stats(&[]).await.unwrap();
-        assert_eq!(cached_paths(&repository), Vec::<String>::new());
-    }
-
     #[gpui::test]
     async fn test_real_git_repository_new_resolves_normal_repository_paths(
         cx: &mut TestAppContext,
@@ -5324,6 +4453,51 @@ mod tests {
                     TreeDiffStatus::Modified { old: base_oid },
                 )]),
             }
+        );
+    }
+
+    #[gpui::test]
+    async fn test_checkout_files_from_index_keeps_staged_changes(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        git_init_repo(repo_dir.path());
+        let file_path = repo_dir.path().join("file.txt");
+        fs::write(&file_path, "head\n").unwrap();
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        git_command(repo_dir.path(), ["commit", "-m", "head"]);
+        fs::write(&file_path, "staged\n").unwrap();
+        git_command(repo_dir.path(), ["add", "file.txt"]);
+        fs::write(&file_path, "unstaged\n").unwrap();
+
+        let repository = RealGitRepository::new(
+            &repo_dir.path().join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+        let paths = vec![RepoPath::new("file.txt").unwrap()];
+
+        repository
+            .checkout_files(None, paths.clone(), Arc::default())
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file_path).unwrap(), "staged\n");
+        assert_eq!(
+            git_command_output(repo_dir.path(), ["show", ":file.txt"]),
+            "staged"
+        );
+
+        repository
+            .checkout_files(Some("HEAD".into()), paths, Arc::default())
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file_path).unwrap(), "head\n");
+        assert_eq!(
+            git_command_output(repo_dir.path(), ["show", ":file.txt"]),
+            "head"
         );
     }
 
@@ -5447,54 +4621,41 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    async fn test_diff_tree_lists_root_commit_files_against_empty_tree(cx: &mut TestAppContext) {
-        disable_git_global_config();
-        cx.executor().allow_parking();
+    #[test]
+    fn test_read_commit_blob_binary_detection() {
+        let mut pickle = b"\x80\x02X\0\x04\0\0".to_vec();
+        pickle.extend_from_slice(&b"A\0".repeat(512));
+        pickle.extend_from_slice(b"q\0.");
+        let mut cases = vec![
+            (pickle, true),
+            (b"hello\n".to_vec(), false),
+            (b"\xFF\xFEH\0e\0l\0l\0o\0\n\0".to_vec(), true),
+            (b"\xFE\xFF\0H\0e\0l\0l\0o\0\n".to_vec(), true),
+            (b"H\0e\0l\0l\0o\0\n\0".to_vec(), true),
+            (b"\0H\0e\0l\0l\0o\0\n".to_vec(), true),
+            (b"\xEF\xBB\xBFhello\0".to_vec(), true),
+            (b"\x89PNG\r\n\x1a\n".to_vec(), true),
+        ];
+        for offset in [4096, 7999, 8000] {
+            let mut bytes = vec![b'a'; offset];
+            bytes.push(0);
+            cases.push((bytes, offset < 8000));
+        }
 
-        let repo_dir = tempfile::tempdir().unwrap();
-        git_init_repo(repo_dir.path());
-        fs::create_dir(repo_dir.path().join("src")).unwrap();
-        fs::write(repo_dir.path().join("README.md"), "readme\n").unwrap();
-        fs::write(repo_dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
-        git_command(repo_dir.path(), ["add", "."]);
-        git_command(repo_dir.path(), ["commit", "-m", "root"]);
-        let root_sha: Oid = git_command_output(repo_dir.path(), ["rev-parse", "HEAD"])
-            .parse()
+        for (bytes, expected_binary) in cases {
+            let mut output = format!("{}\n", bytes.len()).into_bytes();
+            output.extend_from_slice(&bytes);
+            output.push(b'\n');
+            let object = smol::block_on(read_commit_blob(
+                &mut smol::io::Cursor::new(output),
+                &mut String::new(),
+                &mut [0],
+            ))
             .unwrap();
 
-        let repository = RealGitRepository::new(
-            &repo_dir.path().join(".git"),
-            None,
-            Some("git".into()),
-            cx.executor(),
-        )
-        .unwrap();
-
-        assert!(
-            repository
-                .diff_tree(DiffTreeType::Since {
-                    base: format!("{root_sha}^").into(),
-                    head: root_sha.to_string().into(),
-                })
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            repository
-                .diff_tree(DiffTreeType::Since {
-                    base: root_sha.empty_tree_id().into(),
-                    head: root_sha.to_string().into(),
-                })
-                .await
-                .unwrap(),
-            TreeDiff {
-                entries: HashMap::from_iter([
-                    (repo_path("README.md"), TreeDiffStatus::Added),
-                    (repo_path("src/main.rs"), TreeDiffStatus::Added),
-                ]),
-            }
-        );
+            assert_eq!(object.is_binary, expected_binary);
+            assert_eq!(object.content, bytes);
+        }
     }
 
     #[gpui::test]
@@ -6502,246 +5663,6 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    async fn test_checkpoint_basic(cx: &mut TestAppContext) {
-        disable_git_global_config();
-
-        cx.executor().allow_parking();
-
-        let repo_dir = tempfile::tempdir().unwrap();
-
-        git_init_repo(repo_dir.path());
-        let file_path = repo_dir.path().join("file");
-        smol::fs::write(&file_path, "initial").await.unwrap();
-
-        let repo = RealGitRepository::new(
-            &repo_dir.path().join(".git"),
-            None,
-            Some("git".into()),
-            cx.executor(),
-        )
-        .unwrap();
-
-        repo.stage_paths(vec![repo_path("file")], Arc::new(HashMap::default()))
-            .await
-            .unwrap();
-        repo.commit(
-            "Initial commit".into(),
-            None,
-            CommitOptions::default(),
-            AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {}),
-            Arc::new(test_commit_envs()),
-        )
-        .await
-        .unwrap();
-
-        smol::fs::write(&file_path, "modified before checkpoint")
-            .await
-            .unwrap();
-        smol::fs::write(repo_dir.path().join("new_file_before_checkpoint"), "1")
-            .await
-            .unwrap();
-        let checkpoint = repo.checkpoint().await.unwrap();
-
-        // Ensure the user can't see any branches after creating a checkpoint.
-        assert_eq!(repo.branches().await.unwrap().branches.len(), 1);
-
-        smol::fs::write(&file_path, "modified after checkpoint")
-            .await
-            .unwrap();
-        repo.stage_paths(vec![repo_path("file")], Arc::new(HashMap::default()))
-            .await
-            .unwrap();
-        repo.commit(
-            "Commit after checkpoint".into(),
-            None,
-            CommitOptions::default(),
-            AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {}),
-            Arc::new(test_commit_envs()),
-        )
-        .await
-        .unwrap();
-
-        smol::fs::remove_file(repo_dir.path().join("new_file_before_checkpoint"))
-            .await
-            .unwrap();
-        smol::fs::write(repo_dir.path().join("new_file_after_checkpoint"), "2")
-            .await
-            .unwrap();
-
-        // Ensure checkpoint stays alive even after a Git GC.
-        repo.gc().await.unwrap();
-        repo.restore_checkpoint(checkpoint.clone()).await.unwrap();
-
-        assert_eq!(
-            smol::fs::read_to_string(&file_path).await.unwrap(),
-            "modified before checkpoint"
-        );
-        assert_eq!(
-            smol::fs::read_to_string(repo_dir.path().join("new_file_before_checkpoint"))
-                .await
-                .unwrap(),
-            "1"
-        );
-        // See TODO above
-        // assert_eq!(
-        //     smol::fs::read_to_string(repo_dir.path().join("new_file_after_checkpoint"))
-        //         .await
-        //         .ok(),
-        //     None
-        // );
-    }
-
-    #[gpui::test]
-    async fn test_merge_cherry_pick_and_abort(cx: &mut TestAppContext) {
-        disable_git_global_config();
-        cx.executor().allow_parking();
-
-        let repo_dir = tempfile::tempdir().unwrap();
-        let dir = repo_dir.path();
-        git_init_repo(dir);
-        let commit_file = |name: &str, contents: &str| {
-            fs::write(dir.join(name), contents).unwrap();
-            git_command(dir, ["add", name]);
-            git_command(dir, ["commit", "-m", name]);
-        };
-        commit_file("shared", "base\n");
-        git_command(dir, ["switch", "-c", "feature"]);
-        commit_file("shared", "feature\n");
-        commit_file("extra", "extra\n");
-        let extra_commit = git_command_output(dir, ["rev-parse", "HEAD"])
-            .trim()
-            .to_string();
-        git_command(dir, ["switch", "-c", "clean", "main"]);
-        commit_file("clean", "clean\n");
-        git_command(dir, ["switch", "main"]);
-        commit_file("shared", "main\n");
-
-        let repo =
-            RealGitRepository::new(&dir.join(".git"), None, Some("git".into()), cx.executor())
-                .unwrap();
-        let env = Arc::new(test_commit_envs());
-
-        let outcome = repo.cherry_pick(extra_commit.clone(), env.clone()).await;
-        assert_eq!(outcome.unwrap(), MergeOutcome::Completed);
-        assert_eq!(fs::read_to_string(dir.join("extra")).unwrap(), "extra\n");
-
-        repo.cherry_pick(extra_commit.clone(), env.clone())
-            .await
-            .expect_err("picking a commit whose changes are already applied should fail");
-        assert!(!dir.join(".git/CHERRY_PICK_HEAD").exists());
-        repo.cherry_pick("HEAD~1".into(), env.clone())
-            .await
-            .expect_err("picking a commit already on the branch should fail");
-
-        let outcome = repo.merge("clean".into(), env.clone()).await;
-        assert_eq!(outcome.unwrap(), MergeOutcome::Completed);
-        assert_eq!(fs::read_to_string(dir.join("clean")).unwrap(), "clean\n");
-        let outcome = repo.merge("clean".into(), env.clone()).await;
-        assert_eq!(outcome.unwrap(), MergeOutcome::AlreadyUpToDate);
-
-        let outcome = repo.merge("feature".into(), env.clone()).await;
-        assert_eq!(outcome.unwrap(), MergeOutcome::StoppedOnConflicts);
-        assert!(dir.join(".git/MERGE_HEAD").exists());
-
-        fs::write(dir.join("shared"), "resolved\n").unwrap();
-        git_command(dir, ["add", "shared"]);
-        repo.cherry_pick(extra_commit, env.clone())
-            .await
-            .expect_err("a merge in progress should block cherry-picking");
-        repo.merge("clean".into(), env.clone())
-            .await
-            .expect_err("a merge in progress should block merging");
-        assert!(dir.join(".git/MERGE_HEAD").exists());
-        assert_eq!(
-            fs::read_to_string(dir.join("shared")).unwrap(),
-            "resolved\n"
-        );
-
-        repo.abort_merge(env.clone()).await.unwrap();
-        assert!(!dir.join(".git/MERGE_HEAD").exists());
-        assert_eq!(fs::read_to_string(dir.join("shared")).unwrap(), "main\n");
-        repo.abort_merge(env.clone())
-            .await
-            .expect_err("aborting with nothing in progress should fail");
-
-        git_command(dir, ["switch", "-c", "late", "main~3"]);
-        commit_file("late", "late\n");
-        git_command(dir, ["switch", "main"]);
-        git_command(dir, ["config", "branch.main.mergeOptions", "--no-commit"]);
-        let outcome = repo.merge("late".into(), env.clone()).await;
-        assert_eq!(outcome.unwrap(), MergeOutcome::ReadyToCommit);
-        assert!(dir.join(".git/MERGE_HEAD").exists());
-        repo.abort_merge(env).await.unwrap();
-    }
-
-    #[gpui::test]
-    async fn test_squash_commits(cx: &mut TestAppContext) {
-        disable_git_global_config();
-        cx.executor().allow_parking();
-
-        let repo_dir = tempfile::tempdir().unwrap();
-        let dir = repo_dir.path();
-        git_init_repo(dir);
-        let commit_file = |name: &str, contents: &str, message: &str| {
-            fs::write(dir.join(name), contents).unwrap();
-            git_command(dir, ["add", name]);
-            git_command(dir, ["commit", "-m", message]);
-        };
-        let rev = |revision: &str| {
-            git_command_output(dir, ["rev-parse", revision])
-                .trim()
-                .to_string()
-        };
-        commit_file("a", "1", "first");
-        commit_file("a", "2", "second");
-        commit_file("b", "1", "third");
-        commit_file("a", "3", "fourth");
-        let head_tree = rev("HEAD^{tree}");
-        fs::write(dir.join("a"), "uncommitted").unwrap();
-
-        let repo =
-            RealGitRepository::new(&dir.join(".git"), None, Some("git".into()), cx.executor())
-                .unwrap();
-        let env = Arc::new(test_commit_envs());
-
-        repo.squash_commits(vec![rev("HEAD"), rev("HEAD~2")], "x".into(), env.clone())
-            .await
-            .expect_err("commits that aren't next to each other can't be squashed");
-
-        repo.squash_commits(
-            vec![rev("HEAD~1"), rev("HEAD~2")],
-            "second and third".into(),
-            env.clone(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            git_command_output(dir, ["rev-list", "--count", "HEAD"]).trim(),
-            "3"
-        );
-        assert_eq!(rev("HEAD^{tree}"), head_tree);
-        let subjects = git_command_output(dir, ["log", "--format=%s"]);
-        assert_eq!(
-            subjects.lines().collect::<Vec<_>>(),
-            ["fourth", "second and third", "first"]
-        );
-        assert_eq!(fs::read_to_string(dir.join("a")).unwrap(), "uncommitted");
-
-        git_command(dir, ["update-ref", "refs/remotes/origin/main", "HEAD~1"]);
-        repo.squash_commits(vec![rev("HEAD"), rev("HEAD~1")], "x".into(), env.clone())
-            .await
-            .expect_err("pushed commits can't be squashed");
-        git_command(dir, ["update-ref", "-d", "refs/remotes/origin/main"]);
-
-        repo.squash_commits(vec![rev("HEAD~1"), rev("HEAD~2")], "root".into(), env)
-            .await
-            .unwrap();
-        let subjects = git_command_output(dir, ["log", "--format=%s"]);
-        assert_eq!(subjects.lines().collect::<Vec<_>>(), ["fourth", "root"]);
-        assert_eq!(rev("HEAD^{tree}"), head_tree);
-    }
-
     #[cfg(unix)]
     #[gpui::test]
     async fn test_commit_runs_git_hooks(cx: &mut TestAppContext) {
@@ -7011,52 +5932,6 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_checkpoint_empty_repo(cx: &mut TestAppContext) {
-        disable_git_global_config();
-
-        cx.executor().allow_parking();
-
-        let repo_dir = tempfile::tempdir().unwrap();
-        git_init_repo(repo_dir.path());
-        let repo = RealGitRepository::new(
-            &repo_dir.path().join(".git"),
-            None,
-            Some("git".into()),
-            cx.executor(),
-        )
-        .unwrap();
-
-        smol::fs::write(repo_dir.path().join("foo"), "foo")
-            .await
-            .unwrap();
-        let checkpoint_sha = repo.checkpoint().await.unwrap();
-
-        // Ensure the user can't see any branches after creating a checkpoint.
-        assert_eq!(repo.branches().await.unwrap().branches.len(), 1);
-
-        smol::fs::write(repo_dir.path().join("foo"), "bar")
-            .await
-            .unwrap();
-        smol::fs::write(repo_dir.path().join("baz"), "qux")
-            .await
-            .unwrap();
-        repo.restore_checkpoint(checkpoint_sha).await.unwrap();
-        assert_eq!(
-            smol::fs::read_to_string(repo_dir.path().join("foo"))
-                .await
-                .unwrap(),
-            "foo"
-        );
-        // See TODOs above
-        // assert_eq!(
-        //     smol::fs::read_to_string(repo_dir.path().join("baz"))
-        //         .await
-        //         .ok(),
-        //     None
-        // );
-    }
-
-    #[gpui::test]
     async fn test_branches_return_head_when_commit_metadata_cannot_be_read(
         cx: &mut TestAppContext,
     ) {
@@ -7114,111 +5989,6 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    async fn test_compare_checkpoints(cx: &mut TestAppContext) {
-        disable_git_global_config();
-
-        cx.executor().allow_parking();
-
-        let repo_dir = tempfile::tempdir().unwrap();
-        git_init_repo(repo_dir.path());
-        let repo = RealGitRepository::new(
-            &repo_dir.path().join(".git"),
-            None,
-            Some("git".into()),
-            cx.executor(),
-        )
-        .unwrap();
-
-        smol::fs::write(repo_dir.path().join("file1"), "content1")
-            .await
-            .unwrap();
-        let checkpoint1 = repo.checkpoint().await.unwrap();
-
-        smol::fs::write(repo_dir.path().join("file2"), "content2")
-            .await
-            .unwrap();
-        let checkpoint2 = repo.checkpoint().await.unwrap();
-
-        assert!(
-            !repo
-                .compare_checkpoints(checkpoint1, checkpoint2.clone())
-                .await
-                .unwrap()
-        );
-
-        let checkpoint3 = repo.checkpoint().await.unwrap();
-        assert!(
-            repo.compare_checkpoints(checkpoint2, checkpoint3)
-                .await
-                .unwrap()
-        );
-    }
-
-    #[gpui::test]
-    async fn test_checkpoint_exclude_binary_files(cx: &mut TestAppContext) {
-        disable_git_global_config();
-
-        cx.executor().allow_parking();
-
-        let repo_dir = tempfile::tempdir().unwrap();
-        let text_path = repo_dir.path().join("main.rs");
-        let bin_path = repo_dir.path().join("binary.o");
-
-        git_init_repo(repo_dir.path());
-
-        smol::fs::write(&text_path, "fn main() {}").await.unwrap();
-
-        smol::fs::write(&bin_path, "some binary file here")
-            .await
-            .unwrap();
-
-        let repo = RealGitRepository::new(
-            &repo_dir.path().join(".git"),
-            None,
-            Some("git".into()),
-            cx.executor(),
-        )
-        .unwrap();
-
-        // initial commit
-        repo.stage_paths(vec![repo_path("main.rs")], Arc::new(HashMap::default()))
-            .await
-            .unwrap();
-        repo.commit(
-            "Initial commit".into(),
-            None,
-            CommitOptions::default(),
-            AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {}),
-            Arc::new(test_commit_envs()),
-        )
-        .await
-        .unwrap();
-
-        let checkpoint = repo.checkpoint().await.unwrap();
-
-        smol::fs::write(&text_path, "fn main() { println!(\"Modified\"); }")
-            .await
-            .unwrap();
-        smol::fs::write(&bin_path, "Modified binary file")
-            .await
-            .unwrap();
-
-        repo.restore_checkpoint(checkpoint).await.unwrap();
-
-        // Text files should be restored to checkpoint state,
-        // but binaries should not (they aren't tracked)
-        assert_eq!(
-            smol::fs::read_to_string(&text_path).await.unwrap(),
-            "fn main() {}"
-        );
-
-        assert_eq!(
-            smol::fs::read_to_string(&bin_path).await.unwrap(),
-            "Modified binary file"
-        );
-    }
-
     #[test]
     fn test_branches_parsing() {
         // suppress "help: octal escapes are not supported, `\0` is always null"
@@ -7250,7 +6020,7 @@ mod tests {
     #[test]
     fn test_branches_parsing_containing_refs_with_missing_fields() {
         #[allow(clippy::octal_escapes)]
-        let input = " \090012116c03db04344ab10d50348553aa94f1ea0\0refs/heads/broken\n \0eb0cae33272689bd11030822939dd2701c52f81e\0895951d681e5561478c0acdd6905e8aacdfd2249\0refs/heads/dev\0\0\01762948725\0Aaykra\0Add feature\n*\0895951d681e5561478c0acdd6905e8aacdfd2249\0\0refs/heads/main\0\0\01762948695\0Aaykra\0Initial commit\n";
+        let input = " \090012116c03db04344ab10d50348553aa94f1ea0\0refs/heads/broken\n \0eb0cae33272689bd11030822939dd2701c52f81e\0895951d681e5561478c0acdd6905e8aacdfd2249\0refs/heads/dev\0\0\01762948725\0Zed\0Add feature\n*\0895951d681e5561478c0acdd6905e8aacdfd2249\0\0refs/heads/main\0\0\01762948695\0Zed\0Initial commit\n";
 
         let branches = parse_branch_input(input).unwrap();
         assert_eq!(branches.len(), 2);
@@ -7265,7 +6035,7 @@ mod tests {
                         sha: "eb0cae33272689bd11030822939dd2701c52f81e".into(),
                         subject: "Add feature".into(),
                         commit_timestamp: 1762948725,
-                        author_name: SharedString::new_static("Aaykra"),
+                        author_name: SharedString::new_static("Zed"),
                         has_parent: true,
                     })
                 },
@@ -7277,7 +6047,7 @@ mod tests {
                         sha: "895951d681e5561478c0acdd6905e8aacdfd2249".into(),
                         subject: "Initial commit".into(),
                         commit_timestamp: 1762948695,
-                        author_name: SharedString::new_static("Aaykra"),
+                        author_name: SharedString::new_static("Zed"),
                         has_parent: false,
                     })
                 }
@@ -7323,6 +6093,65 @@ mod tests {
             }),
         };
         assert_eq!(upstream.branch_name(), Some("feature/git-pull-request"));
+    }
+
+    #[test]
+    fn test_directory_name_uses_path_style() {
+        let cases = [
+            (
+                "/worktrees/zed/plum-warbler/zed",
+                Some("/repos/zed"),
+                PathStyle::Unix,
+                "plum-warbler",
+            ),
+            (
+                "/worktrees/feature-1",
+                Some("/repos/zed"),
+                PathStyle::Unix,
+                "feature-1",
+            ),
+            ("/worktrees/feature-1", None, PathStyle::Unix, "feature-1"),
+            (
+                r"C:\worktrees\zed\plum-warbler\zed",
+                Some(r"C:\repos\zed"),
+                PathStyle::Windows,
+                "plum-warbler",
+            ),
+            (
+                r"C:\worktrees\feature-1",
+                Some(r"C:\repos\zed"),
+                PathStyle::Windows,
+                "feature-1",
+            ),
+            (
+                r"C:\worktrees\feature-1",
+                None,
+                PathStyle::Windows,
+                "feature-1",
+            ),
+            (
+                "C:/worktrees/zed/plum-warbler/zed",
+                Some("C:/repos/zed"),
+                PathStyle::Windows,
+                "plum-warbler",
+            ),
+        ];
+
+        for (worktree_path, name_anchor, path_style, expected) in cases {
+            let worktree = Worktree {
+                path: PathBuf::from(worktree_path),
+                ref_name: None,
+                sha: "8166e3d".into(),
+                is_main: false,
+                is_bare: false,
+            };
+
+            assert_eq!(
+                worktree.directory_name(name_anchor.map(Path::new), path_style),
+                expected,
+                "directory name for {worktree_path:?} anchored at {name_anchor:?} with {path_style:?}",
+            );
+        }
     }
 
     #[test]
@@ -7685,6 +6514,78 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_archive_checkpoint_round_trip(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let repo_dir = tempfile::tempdir().unwrap();
+        let path = repo_dir.path();
+        git_init_repo(path);
+        // Archive commits must not depend on the user having a Git identity.
+        git_command(path, ["config", "user.useConfigOnly", "true"]);
+        for name in ["staged", "unstaged", "deleted"] {
+            fs::write(path.join(name), "initial").unwrap();
+        }
+        git_command(path, ["add", "--all"]);
+        git_command(path, ["commit", "-m", "Initial commit"]);
+
+        fs::write(path.join("staged"), "staged change").unwrap();
+        git_command(path, ["add", "staged"]);
+        fs::write(path.join("unstaged"), "unstaged change").unwrap();
+        fs::write(path.join("untracked"), "untracked").unwrap();
+        fs::remove_file(path.join("deleted")).unwrap();
+        let status_before = git_command_output(path, ["status", "--porcelain"]);
+
+        let repo =
+            RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+                .unwrap();
+        let (staged_sha, unstaged_sha) = repo.create_archive_checkpoint().await.unwrap();
+
+        assert_eq!(
+            git_command_output(path, ["status", "--porcelain"]),
+            status_before,
+            "archiving must not touch the index or working tree"
+        );
+        assert_eq!(
+            git_command_output(path, ["for-each-ref", "refs/heads"])
+                .lines()
+                .count(),
+            1,
+            "archiving must not create branches"
+        );
+        let leftover_temp_indexes = fs::read_dir(path.join(".git"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("index-"))
+            .count();
+        assert_eq!(leftover_temp_indexes, 0);
+
+        git_command(path, ["reset", "--hard"]);
+        git_command(path, ["clean", "--force"]);
+        repo.restore_archive_checkpoint(staged_sha, unstaged_sha)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            git_command_output(path, ["status", "--porcelain"]),
+            status_before
+        );
+        assert_eq!(
+            fs::read_to_string(path.join("staged")).unwrap(),
+            "staged change"
+        );
+        assert_eq!(
+            fs::read_to_string(path.join("unstaged")).unwrap(),
+            "unstaged change"
+        );
+        assert_eq!(
+            fs::read_to_string(path.join("untracked")).unwrap(),
+            "untracked"
+        );
+        assert!(!path.join("deleted").exists());
+    }
+
+    #[gpui::test]
     async fn test_initial_graph_data_ref_set(cx: &mut TestAppContext) {
         disable_git_global_config();
         cx.executor().allow_parking();
@@ -7714,11 +6615,24 @@ mod tests {
             }
             commits
         };
+        // Commits the worktree without moving HEAD or any branch.
+        let commit_worktree = |parent: Option<&str>| -> Oid {
+            git_command(repo_dir.path(), ["add", "--all"]);
+            let tree = git_command_output(repo_dir.path(), ["write-tree"]);
+            let mut arguments = vec!["commit-tree", tree.trim(), "-m", "commit"];
+            if let Some(parent) = parent {
+                arguments.extend(["-p", parent]);
+            }
+            git_command_output(repo_dir.path(), arguments)
+                .trim()
+                .parse()
+                .unwrap()
+        };
 
         smol::fs::write(repo_dir.path().join("file1"), "1")
             .await
             .unwrap();
-        let branch_sha = repo.checkpoint().await.unwrap().commit_sha;
+        let branch_sha = commit_worktree(None);
         repo.update_ref("refs/heads/main".into(), branch_sha.to_string())
             .await
             .unwrap();
@@ -7726,7 +6640,7 @@ mod tests {
         smol::fs::write(repo_dir.path().join("file2"), "2")
             .await
             .unwrap();
-        let hidden_sha = repo.checkpoint().await.unwrap().commit_sha;
+        let hidden_sha = commit_worktree(Some(&branch_sha.to_string()));
         repo.update_ref("refs/custom/hidden".into(), hidden_sha.to_string())
             .await
             .unwrap();
@@ -7877,30 +6791,6 @@ mod tests {
         );
     }
 
-    impl RealGitRepository {
-        /// Force a Git garbage collection on the repository.
-        fn gc(&self) -> BoxFuture<'_, Result<()>> {
-            let working_directory = self.command_directory();
-            let git_directory = self.path();
-            let git_binary_path = self.any_git_binary_path.clone();
-            let executor = self.executor.clone();
-            self.executor
-                .spawn(async move {
-                    let git_binary_path = git_binary_path.clone();
-                    let git = GitBinary::new(
-                        git_binary_path,
-                        working_directory,
-                        git_directory,
-                        executor,
-                        true,
-                    );
-                    git.run(&["gc", "--prune"]).await?;
-                    Ok(())
-                })
-                .boxed()
-        }
-    }
-
     #[test]
     fn test_parse_remote_urls() {
         let stdout = concat!(
@@ -7986,6 +6876,34 @@ mod tests {
         assert_eq!(
             remote_urls.get("upstream").unwrap(),
             "/Users/user/My Projects/upstream.git"
+        );
+    }
+
+    #[test]
+    fn test_compose_batch_mode_ssh_command() {
+        assert_eq!(
+            compose_batch_mode_ssh_command(None, None, None).as_deref(),
+            Some("ssh -o BatchMode=yes")
+        );
+        assert_eq!(
+            compose_batch_mode_ssh_command(Some("ssh -i key "), Some("ssh -F config"), None)
+                .as_deref(),
+            Some("ssh -i key -o BatchMode=yes"),
+            "GIT_SSH_COMMAND outranks core.sshCommand"
+        );
+        assert_eq!(
+            compose_batch_mode_ssh_command(None, Some("ssh -F config"), Some("plink")).as_deref(),
+            Some("ssh -F config -o BatchMode=yes"),
+            "core.sshCommand outranks GIT_SSH, so it is still composed onto"
+        );
+        assert_eq!(
+            compose_batch_mode_ssh_command(Some(""), None, None).as_deref(),
+            Some("ssh -o BatchMode=yes")
+        );
+        assert_eq!(
+            compose_batch_mode_ssh_command(None, None, Some("plink")),
+            None,
+            "setting GIT_SSH_COMMAND would silently replace the GIT_SSH program"
         );
     }
 }

@@ -1,8 +1,10 @@
 mod action;
+mod agent;
 mod editor;
 mod extension;
 mod fallible_options;
 mod language;
+mod language_model;
 pub mod merge_from;
 mod project;
 mod serde_helper;
@@ -12,11 +14,13 @@ mod title_bar;
 mod workspace;
 
 pub use action::{ActionName, ActionWithArguments, CommandAliasTarget};
+pub use agent::*;
 use anyhow::Context;
 pub use editor::*;
 pub use extension::*;
 pub use fallible_options::*;
 pub use language::*;
+pub use language_model::*;
 pub use merge_from::MergeFrom as MergeFromTrait;
 pub use project::*;
 use serde::de::DeserializeOwned;
@@ -64,36 +68,6 @@ impl std::fmt::Display for PixelSetting {
     }
 }
 
-/// The activity bar's icon size in pixels.
-///
-/// Valid range: 12.0 to 48.0
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    PartialEq,
-    PartialOrd,
-    derive_more::FromStr,
-    derive_more::Deref,
-    derive_more::From,
-)]
-#[serde(transparent)]
-pub struct ActivityBarIconSize(
-    #[serde(serialize_with = "crate::serialize_f32_with_two_decimal_places")] pub f32,
-);
-
-impl std::fmt::Display for ActivityBarIconSize {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let rounded = (self.0 * 100.0).round() / 100.0;
-        write!(f, "{rounded}")
-    }
-}
-
 /// Defines a settings override struct where each field is
 /// `Option<Box<SettingsContent>>`, along with:
 /// - `OVERRIDE_KEYS`: a `&[&str]` of the field names (the JSON keys)
@@ -124,8 +98,9 @@ macro_rules! settings_overrides {
         }
     }
 }
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hash;
+use std::sync::Arc;
 pub use util::serde::default_true;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,8 +190,8 @@ pub struct SettingsContent {
     #[serde(flatten)]
     pub remote: RemoteSettingsContent,
 
-    /// Settings for agent chats.
-    pub agent_chat: Option<AgentChatSettingsContent>,
+    /// Settings related to the command palette.
+    pub command_palette: Option<CommandPaletteSettingsContent>,
 
     /// Settings related to the file finder.
     pub file_finder: Option<FileFinderSettingsContent>,
@@ -224,25 +199,35 @@ pub struct SettingsContent {
     pub call_hierarchy: Option<CallHierarchySettingsContent>,
 
     pub git_panel: Option<GitPanelSettingsContent>,
+    pub git_graph: Option<GitGraphSettingsContent>,
 
     pub tabs: Option<ItemSettingsContent>,
     pub tab_bar: Option<TabBarSettingsContent>,
+    pub tab_switcher: Option<TabSwitcherSettingsContent>,
     pub status_bar: Option<StatusBarSettingsContent>,
-    pub activity_bar: Option<ActivityBarSettingsContent>,
 
     pub preview_tabs: Option<PreviewTabsSettingsContent>,
+
+    pub agent: Option<AgentSettingsContent>,
+    pub agent_servers: Option<AllAgentServersSettings>,
+
+    /// Configuration of audio in Zed.
+    pub audio: Option<AudioSettingsContent>,
 
     /// Whether or not to automatically check for updates.
     ///
     /// Default: true
     pub auto_update: Option<bool>,
 
-    /// This base keymap settings adjusts the default keybindings in Aaykra to be similar
-    /// to other common code editors. By default, Aaykra's keymap closely follows VSCode's
+    /// This base keymap settings adjusts the default keybindings in Zed to be similar
+    /// to other common code editors. By default, Zed's keymap closely follows VSCode's
     /// keymap, with minor adjustments, this corresponds to the "VSCode" setting.
     ///
     /// Default: VSCode
     pub base_keymap: Option<BaseKeymapContent>,
+
+    /// Configuration for the collab panel visual settings.
+    pub collaboration_panel: Option<PanelSettingsContent>,
 
     pub debugger: Option<DebuggerSettingsContent>,
 
@@ -261,12 +246,21 @@ pub struct SettingsContent {
     /// The settings for the markdown preview.
     pub markdown_preview: Option<MarkdownPreviewSettingsContent>,
 
+    pub repl: Option<ReplSettingsContent>,
+
+    /// Whether or not to enable Helix mode.
+    ///
+    /// Default: false
+    pub helix_mode: Option<bool>,
+
     /// Determines when the mouse cursor should be hidden in response to
     /// keyboard input. Applies globally across all input surfaces (editors,
     /// terminals, palettes, etc.).
     ///
     /// Default: on_typing_and_action
     pub hide_mouse: Option<HideMouseMode>,
+
+    pub journal: Option<JournalSettingsContent>,
 
     /// A map of log scopes to the desired log level.
     /// Useful for filtering out noisy logs or enabling more verbose logging.
@@ -276,11 +270,13 @@ pub struct SettingsContent {
 
     pub line_indicator_format: Option<LineIndicatorFormat>,
 
+    pub language_models: Option<AllLanguageModelSettingsContent>,
+
+    pub copilot: Option<CopilotSettingsContent>,
+
     pub outline_panel: Option<OutlinePanelSettingsContent>,
 
     pub project_panel: Option<ProjectPanelSettingsContent>,
-
-    pub search_panel: Option<SearchPanelSettingsContent>,
 
     /// Configuration for Node-related features
     pub node: Option<NodeBinarySettings>,
@@ -293,23 +289,39 @@ pub struct SettingsContent {
     /// Default: off
     pub reduce_motion: Option<ReduceMotionMode>,
 
-    /// The URL of the Aaykra server to connect to.
+    /// The URL of the Zed server to connect to.
     pub server_url: Option<String>,
 
     /// The URL used as the key for credential storage.
     ///
     /// When set, credentials are stored under this URL instead of `server_url`.
-    /// This allows running multiple Aaykra instances side by side without them
+    /// This allows running multiple Zed instances side by side without them
     /// overwriting each other's keychain entries.
     pub credentials_url: Option<String>,
 
     /// Configuration for session-related features
     pub session: Option<SessionSettingsContent>,
+    /// Control what info is collected by Zed.
+    pub telemetry: Option<TelemetrySettingsContent>,
 
-    /// Configuration of the terminal in Aaykra.
+    /// Configuration of the terminal in Zed.
     pub terminal: Option<TerminalSettingsContent>,
 
     pub title_bar: Option<TitleBarSettingsContent>,
+
+    /// Whether or not to enable Vim mode.
+    ///
+    /// Default: false
+    pub vim_mode: Option<bool>,
+
+    // Settings related to calls in Zed
+    pub calls: Option<CallSettingsContent>,
+
+    /// Settings for the which-key popup.
+    pub which_key: Option<WhichKeySettingsContent>,
+
+    /// Settings related to Vim mode in Zed.
+    pub vim: Option<VimSettingsContent>,
 
     /// Number of lines to search for modelines at the beginning and end of files.
     /// Modelines contain editor directives (e.g., vim/emacs settings) that configure
@@ -318,18 +330,21 @@ pub struct SettingsContent {
     /// Default: 5
     pub modeline_lines: Option<usize>,
 
+    /// Local overrides for feature flags, keyed by flag name.
+    pub feature_flags: Option<FeatureFlagsMap>,
+
     /// Settings for developer-oriented instrumentation tools (profilers,
     /// tracers, etc.) that can be toggled at runtime.
     pub instrumentation: Option<InstrumentationSettingsContent>,
 }
 
 /// Configuration for developer-oriented instrumentation tools that collect
-/// diagnostic data about a running Aaykra instance.
+/// diagnostic data about a running Zed instance.
 #[with_fallible_options]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
 pub struct InstrumentationSettingsContent {
     /// Configuration for the performance profiler, accessed via the
-    /// `aaykra: open performance profiler` action.
+    /// `zed: open performance profiler` action.
     pub performance_profiler: Option<PerformanceProfilerSettingsContent>,
 }
 
@@ -346,6 +361,42 @@ pub struct PerformanceProfilerSettingsContent {
     pub enabled: Option<bool>,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, MergeFrom)]
+#[serde(transparent)]
+pub struct FeatureFlagsMap(pub HashMap<String, String>);
+
+// A manual `JsonSchema` impl keeps this type's schema registered under a
+// unique name. The derived impl on a `#[serde(transparent)]` newtype around
+// `HashMap<String, String>` would inline to the map's own schema name (`Map_of_string`),
+// which is shared with every other `HashMap<String, String>` setting field in
+// `SettingsContent`. A named placeholder lets `json_schema_store` find and
+// replace just this field's schema at runtime without clobbering the others.
+impl JsonSchema for FeatureFlagsMap {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "FeatureFlagsMap".into()
+    }
+
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "object",
+            "additionalProperties": { "type": "string" }
+        })
+    }
+}
+
+impl std::ops::Deref for FeatureFlagsMap {
+    type Target = HashMap<String, String>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for FeatureFlagsMap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 impl SettingsContent {
     pub fn languages_mut(&mut self) -> &mut HashMap<String, LanguageSettingsContent> {
         &mut self.project.all_languages.languages.0
@@ -355,14 +406,13 @@ impl SettingsContent {
 fallible_options::flattened_deserialize!(SettingsContent {
     sections: { project, theme, extension, workspace, editor, remote },
     options: {
-        agent_chat, call_hierarchy, file_finder, git_panel, tabs, tab_bar, status_bar, activity_bar,
-        preview_tabs,
-        auto_update, base_keymap, debugger, diagnostics,
+        call_hierarchy, command_palette, file_finder, git_panel, git_graph, tabs, tab_bar, tab_switcher, status_bar, preview_tabs, agent,
+        agent_servers, audio, auto_update, base_keymap, collaboration_panel, debugger, diagnostics,
         git,
-        global_lsp_settings, image_viewer, markdown_preview, hide_mouse,
-        log, line_indicator_format, outline_panel, project_panel, search_panel,
-        node, proxy, reduce_motion, server_url, credentials_url, session, terminal,
-        title_bar, modeline_lines,
+        global_lsp_settings, image_viewer, markdown_preview, repl, helix_mode, hide_mouse,
+        journal, log, line_indicator_format, language_models, copilot, outline_panel, project_panel,
+        node, proxy, reduce_motion, server_url, credentials_url, session, telemetry, terminal,
+        title_bar, vim_mode, calls, which_key, vim, modeline_lines, feature_flags,
         instrumentation,
     },
     defaults: {},
@@ -428,7 +478,7 @@ pub enum ProfileBase {
     /// Apply profile settings on top of the user's current settings.
     #[default]
     User,
-    /// Apply profile settings on top of Aaykra's default settings, ignoring user customizations.
+    /// Apply profile settings on top of Zed's default settings, ignoring user customizations.
     Default,
 }
 
@@ -439,7 +489,7 @@ pub struct SettingsProfile {
     /// What base settings to start from before applying this profile's overrides.
     ///
     /// - `user`: Apply on top of user's settings (default)
-    /// - `default`: Apply on top of Aaykra's default settings, ignoring user customizations
+    /// - `default`: Apply on top of Zed's default settings, ignoring user customizations
     #[serde(default)]
     pub base: ProfileBase,
 
@@ -470,7 +520,7 @@ pub struct ExtensionsSettingsContent {
 
 /// Base key bindings scheme. Base keymaps can be overridden with user keymaps.
 ///
-/// Default: Aaykra
+/// Default: Zed
 #[derive(
     Copy,
     Clone,
@@ -499,7 +549,7 @@ pub enum BaseKeymapContent {
 
 impl strum::VariantNames for BaseKeymapContent {
     const VARIANTS: &'static [&'static str] = &[
-        "Aaykra",
+        "Zed",
         "VSCode",
         "JetBrains",
         "Sublime Text",
@@ -511,14 +561,87 @@ impl strum::VariantNames for BaseKeymapContent {
     ];
 }
 
+/// Configuration of audio in Zed.
 #[with_fallible_options]
-#[derive(Default, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Clone, MergeFrom)]
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug)]
+pub struct AudioSettingsContent {
+    /// Select specific output audio device.
+    #[serde(rename = "experimental.output_audio_device")]
+    pub output_audio_device: Option<AudioOutputDeviceName>,
+    /// Select specific input audio device.
+    #[serde(rename = "experimental.input_audio_device")]
+    pub input_audio_device: Option<AudioInputDeviceName>,
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct AudioOutputDeviceName(pub Option<String>);
+
+impl AsRef<Option<String>> for AudioInputDeviceName {
+    fn as_ref(&self) -> &Option<String> {
+        &self.0
+    }
+}
+
+impl From<Option<String>> for AudioInputDeviceName {
+    fn from(value: Option<String>) -> Self {
+        Self(value)
+    }
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct AudioInputDeviceName(pub Option<String>);
+
+impl AsRef<Option<String>> for AudioOutputDeviceName {
+    fn as_ref(&self) -> &Option<String> {
+        &self.0
+    }
+}
+
+impl From<Option<String>> for AudioOutputDeviceName {
+    fn from(value: Option<String>) -> Self {
+        Self(value)
+    }
+}
+
+/// Control what info is collected by Zed.
+#[with_fallible_options]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Debug, MergeFrom)]
+pub struct TelemetrySettingsContent {
+    /// Send debug info like crash reports.
+    ///
+    /// Default: true
+    pub diagnostics: Option<bool>,
+    /// Send anonymized usage data like what languages you're using Zed with.
+    ///
+    /// Default: true
+    pub metrics: Option<bool>,
+    /// Allow sending requests to Anthropic models that cannot be offered with
+    /// Zero Data Retention.
+    ///
+    /// Default: false
+    pub anthropic_retention: Option<bool>,
+}
+
+impl Default for TelemetrySettingsContent {
+    fn default() -> Self {
+        Self {
+            diagnostics: Some(true),
+            metrics: Some(true),
+            anthropic_retention: Some(false),
+        }
+    }
+}
+
+#[with_fallible_options]
+#[derive(Default, Debug, PartialEq, Serialize, Deserialize, JsonSchema, Clone, MergeFrom)]
 pub struct DebuggerSettingsContent {
     /// Determines the stepping granularity.
     ///
     /// Default: line
     pub stepping_granularity: Option<SteppingGranularity>,
-    /// Whether the breakpoints should be reused across Aaykra sessions.
+    /// Whether the breakpoints should be reused across Zed sessions.
     ///
     /// Default: true
     pub save_breakpoints: Option<bool>,
@@ -530,7 +653,7 @@ pub struct DebuggerSettingsContent {
     ///
     /// Default: 2000ms
     pub timeout: Option<u64>,
-    /// Whether to log messages between active debug adapters and Aaykra
+    /// Whether to log messages between active debug adapters and Zed
     ///
     /// Default: true
     pub log_dap_communications: Option<bool>,
@@ -540,8 +663,16 @@ pub struct DebuggerSettingsContent {
     pub format_dap_log_messages: Option<bool>,
     /// The dock position of the debug panel
     ///
-    /// Default: Left
+    /// Default: Bottom
     pub dock: Option<DockPosition>,
+    /// Default width of the debug panel in pixels when docked to the left or right.
+    ///
+    /// Default: 300
+    pub default_width: Option<PixelSetting>,
+    /// Default height of the debug panel in pixels when docked to the bottom.
+    ///
+    /// Default: 300
+    pub default_height: Option<PixelSetting>,
 }
 
 /// The granularity of one 'step' in the stepping requests `next`, `stepIn`, `stepOut`, and `stepBack`.
@@ -591,9 +722,28 @@ pub enum DockPosition {
     Right,
 }
 
+/// Configuration of voice calls in Zed.
+#[with_fallible_options]
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug)]
+pub struct CallSettingsContent {
+    /// Whether the microphone should be muted when joining a channel or a call.
+    ///
+    /// Default: false
+    pub mute_on_join: Option<bool>,
+
+    /// Whether your current project should be shared when joining an empty channel.
+    ///
+    /// Default: false
+    pub share_on_join: Option<bool>,
+}
+
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug)]
 pub struct GitPanelSettingsContent {
+    /// Whether to show relative or absolute dates in commit history.
+    ///
+    /// Default: relative
+    pub date_style: Option<GitDateStyle>,
     /// Whether to show the panel button in the status bar.
     ///
     /// Default: true
@@ -659,7 +809,7 @@ pub struct GitPanelSettingsContent {
 
     /// Whether to show a badge on the git panel icon with the count of uncommitted changes.
     ///
-    /// Default: true
+    /// Default: false
     pub show_count_badge: Option<bool>,
 
     /// Whether the git panel should open on startup.
@@ -678,17 +828,26 @@ pub struct GitPanelSettingsContent {
     /// Default: project_diff
     pub entry_primary_click_action: Option<GitPanelClickBehavior>,
 
-    /// How commits are shown in the Git panel's History tab.
+    /// Whether the commit message editor is shown in the Git panel by default.
     ///
-    /// Default: detailed
-    pub history_style: Option<GitPanelHistoryStyle>,
+    /// Default: expanded
+    pub commit_editor: Option<GitPanelCommitEditor>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug)]
+pub struct GitGraphSettingsContent {
+    /// Whether to show relative or absolute dates in graph rows.
+    ///
+    /// Default: absolute
+    pub date_style: Option<GitDateStyle>,
 }
 
 #[derive(
-    Default,
     Copy,
     Clone,
     Debug,
+    Default,
     Serialize,
     Deserialize,
     JsonSchema,
@@ -699,12 +858,12 @@ pub struct GitPanelSettingsContent {
     strum::VariantNames,
 )]
 #[serde(rename_all = "snake_case")]
-pub enum GitPanelHistoryStyle {
-    /// Two lines per commit, with the author's avatar, the date and the SHA.
+pub enum GitPanelCommitEditor {
+    /// Show the commit message editor.
     #[default]
-    Detailed,
-    /// One line per commit, with a branch graph.
-    Graph,
+    Expanded,
+    /// Hide the commit message editor, leaving only the commit button row.
+    Collapsed,
 }
 
 #[derive(
@@ -823,6 +982,15 @@ pub struct PanelSettingsContent {
 
 #[with_fallible_options]
 #[derive(Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq)]
+pub struct CommandPaletteSettingsContent {
+    /// Whether to use command history ranking for sorting in the command palette.
+    ///
+    /// Default: true
+    pub use_command_history: Option<bool>,
+}
+
+#[with_fallible_options]
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq)]
 pub struct FileFinderSettingsContent {
     /// Whether to show file icons in the file finder.
     ///
@@ -837,10 +1005,19 @@ pub struct FileFinderSettingsContent {
     /// Default: true
     pub skip_focus_for_active_in_search: Option<bool>,
     /// Whether to use gitignored files when searching.
-    /// Only the file Aaykra had indexed will be used, not necessary all the gitignored files.
+    /// Only the file Zed had indexed will be used, not necessary all the gitignored files.
     ///
     /// Default: Smart
     pub include_ignored: Option<IncludeIgnoredContent>,
+    /// Whether to include text channels in file finder results.
+    ///
+    /// Default: false
+    pub include_channels: Option<bool>,
+    /// Whether to pre-fill the file finder's query with the text selected in the
+    /// focused item (e.g. an editor or a terminal) when it is opened.
+    ///
+    /// Default: true
+    pub prefill_query_from_selection: Option<bool>,
 }
 
 #[derive(
@@ -861,7 +1038,7 @@ pub struct FileFinderSettingsContent {
 pub enum IncludeIgnoredContent {
     /// Use all gitignored files
     All,
-    /// Use only the files Aaykra had indexed
+    /// Use only the files Zed had indexed
     Indexed,
     /// Be smart and search for ignored when called from a gitignored worktree
     #[default]
@@ -914,20 +1091,140 @@ pub struct CallHierarchySettingsContent {
 }
 
 #[with_fallible_options]
-#[derive(Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, PartialEq)]
-pub struct SearchPanelSettingsContent {
-    /// Whether to show the search panel button in the activity bar.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug, JsonSchema, MergeFrom)]
+pub struct VimSettingsContent {
+    pub default_mode: Option<ModeContent>,
+    pub toggle_relative_line_numbers: Option<bool>,
+    pub use_system_clipboard: Option<UseSystemClipboard>,
+    pub use_smartcase_find: Option<bool>,
+    pub use_regex_search: Option<bool>,
+    /// When enabled, the `:substitute` command replaces all matches in a line
+    /// by default. The 'g' flag then toggles this behavior.,
+    pub gdefault: Option<bool>,
+    pub custom_digraphs: Option<HashMap<String, Arc<str>>>,
+    pub highlight_on_yank_duration: Option<u64>,
+    pub cursor_shape: Option<CursorShapeSettings>,
+    /// When enabled, edit predictions are shown in Vim normal mode.
+    /// By default, edit predictions are only shown in insert and replace modes.
+    pub show_edit_predictions_in_normal_mode: Option<bool>,
+}
+
+#[derive(
+    Copy,
+    Clone,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Debug,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ModeContent {
+    #[default]
+    Normal,
+    Insert,
+}
+
+/// Controls when to use system clipboard.
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UseSystemClipboard {
+    /// Don't use system clipboard.
+    Never,
+    /// Use system clipboard.
+    Always,
+    /// Use system clipboard for yank operations.
+    OnYank,
+}
+
+/// Cursor shape configuration for insert mode in Vim.
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum VimInsertModeCursorShape {
+    /// Inherit cursor shape from the editor's base cursor_shape setting.
+    Inherit,
+    /// Vertical bar cursor.
+    Bar,
+    /// Block cursor that surrounds the character.
+    Block,
+    /// Underline cursor.
+    Underline,
+    /// Hollow box cursor.
+    Hollow,
+}
+
+/// The settings for cursor shape.
+#[with_fallible_options]
+#[derive(
+    Copy, Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema, MergeFrom,
+)]
+pub struct CursorShapeSettings {
+    /// Cursor shape for the normal mode.
     ///
-    /// Default: true
-    pub button: Option<bool>,
-    /// Customize default width (in pixels) taken by the search panel
+    /// Default: block
+    pub normal: Option<CursorShape>,
+    /// Cursor shape for the replace mode.
     ///
-    /// Default: 300
-    pub default_width: Option<PixelSetting>,
-    /// The position of the search panel
+    /// Default: underline
+    pub replace: Option<CursorShape>,
+    /// Cursor shape for the visual mode.
     ///
-    /// Default: left
-    pub dock: Option<DockSide>,
+    /// Default: block
+    pub visual: Option<CursorShape>,
+    /// Cursor shape for the insert mode.
+    ///
+    /// The default value follows the primary cursor_shape.
+    pub insert: Option<VimInsertModeCursorShape>,
+}
+
+/// Settings specific to journaling
+#[with_fallible_options]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+pub struct JournalSettingsContent {
+    /// The path of the directory where journal entries are stored.
+    ///
+    /// Default: `~`
+    pub path: Option<String>,
+    /// What format to display the hours in.
+    ///
+    /// Default: hour12
+    pub hour_format: Option<HourFormat>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum HourFormat {
+    #[default]
+    Hour12,
+    Hour24,
 }
 
 #[with_fallible_options]
@@ -1063,6 +1360,12 @@ pub struct MarkdownPreviewSettingsContent {
     /// The theme to use for the markdown preview.
     /// Falls back to the main editor theme if unset.
     pub theme: Option<ThemeSelection>,
+    /// The weight of headings (H1 through H6) in the markdown preview, in CSS
+    /// units from 100 to 900. Also applies to rendered Markdown cells in
+    /// notebooks, which share the preview typography.
+    ///
+    /// Default: 600
+    pub heading_font_weight: Option<FontWeightContent>,
     /// Whether to automatically open Markdown files in the preview.
     ///
     /// Default: false
@@ -1078,361 +1381,6 @@ pub struct MarkdownPreviewSettingsContent {
     ///
     /// Default: 800
     pub max_width: Option<PixelSetting>,
-}
-
-/// Settings for agent chats.
-#[with_fallible_options]
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
-pub struct AgentChatSettingsContent {
-    /// Show agent chats in Aaykra. When off, the agent panel, its commands and all agent work are
-    /// hidden, and running agents stop.
-    ///
-    /// Default: true
-    pub enabled: Option<bool>,
-    /// Which side of the window the agent panel docks to.
-    ///
-    /// Default: left
-    pub dock: Option<DockSide>,
-    /// Which side of the window a chat docks to when you move it out of its tab.
-    ///
-    /// Default: right
-    pub chat_panel_dock: Option<DockSide>,
-    /// Which key sends a message from the chat box.
-    ///
-    /// Default: "enter"
-    pub send_with: Option<AgentChatSendKey>,
-    /// Fold each turn's thinking, tool calls and narration into one line, leaving only the reply.
-    ///
-    /// Default: false
-    pub compact_transcript: Option<bool>,
-    /// The layout of the model and effort picker.
-    ///
-    /// Default: "full"
-    pub model_picker: Option<AgentChatModelPickerLayout>,
-    /// Show a microphone button in the chat box for on-device dictation.
-    ///
-    /// Default: true
-    pub dictation: Option<bool>,
-    /// Play a sound when an agent finishes.
-    ///
-    /// Default: true
-    pub sound_when_done: Option<bool>,
-    /// Play a sound when an agent needs your input.
-    ///
-    /// Default: true
-    pub sound_when_needs_input: Option<bool>,
-    /// Play a sound when an agent fails.
-    ///
-    /// Default: true
-    pub sound_on_error: Option<bool>,
-    /// Show a desktop notification when an agent finishes, needs input or fails.
-    ///
-    /// Default: false
-    pub notifications: Option<bool>,
-    /// Only notify when Aaykra is not the active app.
-    ///
-    /// Default: true
-    pub notify_only_in_background: Option<bool>,
-    /// Compact Claude Code and Codex chats once their context reaches `auto_compact_limit`.
-    /// When off, each agent compacts on its own when the context is nearly full.
-    ///
-    /// Default: false
-    pub auto_compact: Option<bool>,
-    /// The context size, in tokens, at which to compact. Between 100K and 1M.
-    ///
-    /// Default: 200000
-    pub auto_compact_limit: Option<ContextTokens>,
-    /// The effort new chats start with. "last_used" keeps the effort of your last chat with that
-    /// agent. A model that doesn't offer the effort uses its own default.
-    ///
-    /// Default: "last_used"
-    pub default_effort: Option<AgentChatDefaultEffort>,
-    /// The permission mode new chats start with, for each agent.
-    pub default_permission: Option<AgentChatDefaultPermissionContent>,
-    /// Which agents appear in the new chat menu and in Continue Saved Chat.
-    pub agents: Option<AgentChatAgentsContent>,
-    /// What a message sent while the agent is working does.
-    ///
-    /// Default: "queue"
-    pub while_working: Option<AgentChatWhileWorking>,
-    /// Ask before quitting or restarting Aaykra while an agent is working, since that stops it.
-    ///
-    /// Default: true
-    pub confirm_quit_while_working: Option<bool>,
-    /// Keep the computer from going to sleep while an agent is working.
-    ///
-    /// Default: true
-    pub prevent_idle_sleep: Option<bool>,
-    /// Let Claude Code chats use your Chrome browser through the Claude in Chrome extension.
-    ///
-    /// Default: true
-    pub claude_in_chrome: Option<bool>,
-    /// How the Git panel writes commit messages.
-    pub commit_message: Option<AgentChatCommitMessageContent>,
-}
-
-#[with_fallible_options]
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
-pub struct AgentChatCommitMessageContent {
-    /// The agent that writes commit messages. When unset, the first installed agent.
-    pub agent: Option<AgentChatAgent>,
-    /// The model the agent uses. When unset, a small, fast model.
-    pub model: Option<String>,
-    /// Extra instructions for commit messages, such as the language or style to use.
-    pub instructions: Option<String>,
-}
-
-#[with_fallible_options]
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    Default,
-    PartialEq,
-    Eq,
-    strum::VariantArray,
-    strum::VariantNames,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentChatAgent {
-    #[default]
-    Automatic,
-    #[strum(serialize = "Claude Code")]
-    ClaudeCode,
-    Codex,
-    #[strum(serialize = "OpenCode")]
-    Opencode,
-    Antigravity,
-}
-
-#[with_fallible_options]
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
-pub struct AgentChatDefaultPermissionContent {
-    /// Default: "auto"
-    pub claude_code: Option<ClaudeCodePermissionDefault>,
-    /// Default: "auto"
-    pub codex: Option<CodexPermissionDefault>,
-    /// Default: "auto"
-    pub opencode: Option<OpencodePermissionDefault>,
-    /// Default: "auto"
-    pub antigravity: Option<AntigravityPermissionDefault>,
-}
-
-#[with_fallible_options]
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, MergeFrom, Default, PartialEq)]
-pub struct AgentChatAgentsContent {
-    /// Default: true
-    pub claude_code: Option<bool>,
-    /// Default: true
-    pub codex: Option<bool>,
-    /// Default: true
-    pub opencode: Option<bool>,
-    /// Default: true
-    pub antigravity: Option<bool>,
-}
-
-#[with_fallible_options]
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    Default,
-    PartialEq,
-    strum::VariantArray,
-    strum::VariantNames,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentChatDefaultEffort {
-    #[default]
-    #[strum(serialize = "Last Used")]
-    LastUsed,
-    Minimal,
-    Low,
-    Medium,
-    High,
-    #[serde(rename = "xhigh")]
-    #[strum(serialize = "X-High")]
-    XHigh,
-    Max,
-}
-
-#[with_fallible_options]
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    Default,
-    PartialEq,
-    strum::VariantArray,
-    strum::VariantNames,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ClaudeCodePermissionDefault {
-    Ask,
-    #[strum(serialize = "Accept Edits")]
-    AcceptEdits,
-    #[default]
-    Auto,
-    #[strum(serialize = "Don't Ask")]
-    DontAsk,
-    Bypass,
-}
-
-#[with_fallible_options]
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    Default,
-    PartialEq,
-    strum::VariantArray,
-    strum::VariantNames,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum CodexPermissionDefault {
-    #[strum(serialize = "Read Only")]
-    ReadOnly,
-    #[default]
-    Auto,
-    #[strum(serialize = "Approve for Me")]
-    ApproveForMe,
-    #[strum(serialize = "Full Access")]
-    FullAccess,
-}
-
-#[with_fallible_options]
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    Default,
-    PartialEq,
-    strum::VariantArray,
-    strum::VariantNames,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum OpencodePermissionDefault {
-    Ask,
-    #[strum(serialize = "Accept Edits")]
-    AcceptEdits,
-    #[default]
-    Auto,
-    #[strum(serialize = "Full Access")]
-    FullAccess,
-}
-
-#[with_fallible_options]
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    Default,
-    PartialEq,
-    strum::VariantArray,
-    strum::VariantNames,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum AntigravityPermissionDefault {
-    Ask,
-    #[strum(serialize = "Accept Edits")]
-    AcceptEdits,
-    #[default]
-    Auto,
-    #[strum(serialize = "Full Access")]
-    FullAccess,
-}
-
-#[with_fallible_options]
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    Default,
-    PartialEq,
-    strum::VariantArray,
-    strum::VariantNames,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentChatWhileWorking {
-    /// The message waits in the queue and is sent when the agent finishes.
-    #[default]
-    Queue,
-    /// The message is sent right away, so the agent sees it mid-task.
-    Steer,
-}
-
-#[with_fallible_options]
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    Default,
-    PartialEq,
-    strum::VariantArray,
-    strum::VariantNames,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentChatSendKey {
-    /// Enter sends; Shift-Enter adds a line.
-    #[default]
-    Enter,
-    /// Cmd-Enter (Ctrl-Enter on Linux and Windows) sends; Enter adds a line.
-    ModifierEnter,
-}
-
-#[with_fallible_options]
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    Default,
-    PartialEq,
-    strum::VariantArray,
-    strum::VariantNames,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentChatModelPickerLayout {
-    /// A model list with an effort row and options below it.
-    #[default]
-    Full,
-    /// An effort slider above a short model list.
-    Compact,
 }
 
 /// The settings for the image viewer.
@@ -1473,7 +1421,32 @@ pub enum ImageFileSizeUnit {
 pub struct RemoteSettingsContent {
     pub ssh_connections: Option<Vec<SshConnection>>,
     pub wsl_connections: Option<Vec<WslConnection>>,
+    pub dev_container_connections: Option<Vec<DevContainerConnection>>,
     pub read_ssh_config: Option<bool>,
+    pub use_podman: Option<bool>,
+    /// Whether to build dev container images with BuildKit.
+    ///
+    /// When unset, Zed auto-detects BuildKit by probing for the `buildx` CLI
+    /// plugin. Set to `false` to force the classic Docker builder, which is
+    /// required for Docker-compatible engines that lack an integrated BuildKit
+    /// (e.g. Apple Container via a Docker-API bridge), where BuildKit builds
+    /// cannot resolve locally-built images.
+    ///
+    /// Default: null (auto-detect)
+    pub dev_container_use_buildkit: Option<bool>,
+}
+
+#[with_fallible_options]
+#[derive(
+    Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, JsonSchema, MergeFrom, Hash,
+)]
+pub struct DevContainerConnection {
+    pub name: String,
+    pub remote_user: String,
+    pub container_id: String,
+    pub use_podman: bool,
+    pub extension_ids: Vec<String>,
+    pub remote_env: BTreeMap<String, String>,
 }
 
 #[with_fallible_options]
@@ -1523,6 +1496,62 @@ pub struct SshPortForwardOption {
     pub local_port: u16,
     pub remote_host: Option<String>,
     pub remote_port: u16,
+}
+
+/// Settings for configuring REPL display and behavior.
+#[with_fallible_options]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct ReplSettingsContent {
+    /// Maximum number of lines to keep in REPL's scrollback buffer.
+    /// Clamped with [4, 256] range.
+    ///
+    /// Default: 32
+    pub max_lines: Option<usize>,
+    /// Maximum number of columns to keep in REPL's scrollback buffer.
+    /// Clamped with [20, 512] range.
+    ///
+    /// Default: 128
+    pub max_columns: Option<usize>,
+    /// Whether to show small single-line outputs inline instead of in a block.
+    ///
+    /// Default: true
+    pub inline_output: Option<bool>,
+    /// Maximum number of characters for an output to be shown inline.
+    /// Only applies when `inline_output` is true.
+    ///
+    /// Default: 50
+    pub inline_output_max_length: Option<usize>,
+    /// Maximum number of lines of output to display before scrolling.
+    /// Set to 0 to disable output height limits.
+    ///
+    /// Default: 0
+    pub output_max_height_lines: Option<usize>,
+}
+
+/// Settings for configuring the tab switcher behaviour.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct TabSwitcherSettingsContent {
+    /// When false, files are not shown while cycling through the tab switcher.
+    /// Only the confirmed file (when the modifier key is released) is shown and
+    /// recorded in the MRU history.
+    ///
+    /// Default: true
+    pub show_file_preview: Option<bool>,
+}
+
+/// Settings for configuring the which-key popup behaviour.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom)]
+pub struct WhichKeySettingsContent {
+    /// Whether to show the which-key popup when holding down key combinations.
+    /// When enabled, the pending keystrokes indicator remains visible, but its binding preview
+    /// popover is disabled.
+    ///
+    /// Default: false
+    pub enabled: Option<bool>,
+    /// Delay in milliseconds before showing the which-key popup.
+    ///
+    /// Default: 1000
+    pub delay_ms: Option<u64>,
 }
 
 // An ExtendingVec in the settings can only accumulate new values.
@@ -1619,7 +1648,7 @@ impl<T: Clone + std::hash::Hash + Eq> merge_from::MergeFrom for ExtendingSet<T> 
 // A SaturatingBool in the settings can only ever be set to true,
 // later attempts to set it to false will be ignored.
 //
-// Currently unused but kept for settings that must never be un-set.
+// Used by `disable_ai`.
 #[derive(Debug, Default, Copy, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SaturatingBool(pub bool);
 
@@ -1680,99 +1709,5 @@ impl std::str::FromStr for DelayMs {
             .parse::<u64>()
             .map(DelayMs)
             .with_context(|| format!("failed to parse delay duration: {s}"))
-    }
-}
-
-#[derive(
-    Copy, Clone, Default, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, MergeFrom, JsonSchema,
-)]
-#[serde(transparent)]
-pub struct ContextTokens(#[schemars(range(min = 100_000, max = 1_000_000))] pub u64);
-
-impl<'de> Deserialize<'de> for ContextTokens {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let tokens = u64::deserialize(deserializer)?;
-        Ok(Self(tokens.clamp(Self::MIN, Self::MAX)))
-    }
-}
-
-impl ContextTokens {
-    pub const MIN: u64 = 100_000;
-    pub const MAX: u64 = 1_000_000;
-
-    pub fn clamped(self) -> u64 {
-        self.0.clamp(Self::MIN, Self::MAX)
-    }
-}
-
-impl From<u64> for ContextTokens {
-    fn from(n: u64) -> Self {
-        Self(n)
-    }
-}
-
-impl std::fmt::Display for ContextTokens {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.0 >= 1_000_000 && self.0.is_multiple_of(1_000_000) {
-            write!(f, "{}M", self.0 / 1_000_000)
-        } else if self.0.is_multiple_of(1_000) {
-            write!(f, "{}K", self.0 / 1_000)
-        } else {
-            write!(f, "{}", self.0)
-        }
-    }
-}
-
-impl std::str::FromStr for ContextTokens {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let text = s.trim().replace([',', '_'], "").to_lowercase();
-        let (number, scale) = if let Some(number) = text.strip_suffix('m') {
-            (number, 1_000_000.)
-        } else if let Some(number) = text.strip_suffix('k') {
-            (number, 1_000.)
-        } else {
-            (text.as_str(), 1.)
-        };
-        let value = number
-            .trim()
-            .parse::<f64>()
-            .with_context(|| format!("failed to parse token count: {s}"))?;
-        anyhow::ensure!(value.is_finite() && value >= 0., "invalid token count: {s}");
-        Ok(Self((value * scale).round() as u64))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::ContextTokens;
-
-    #[test]
-    fn context_tokens_read_and_print_as_people_write_them() {
-        for (text, tokens) in [
-            ("200K", 200_000),
-            ("250k", 250_000),
-            ("1M", 1_000_000),
-            ("1.5m", 1_500_000),
-            ("150,000", 150_000),
-            (" 120000 ", 120_000),
-        ] {
-            assert_eq!(
-                text.parse::<ContextTokens>().ok(),
-                Some(ContextTokens(tokens)),
-                "{text}"
-            );
-        }
-        assert!("lots".parse::<ContextTokens>().is_err());
-        assert!("-5k".parse::<ContextTokens>().is_err());
-        assert_eq!(ContextTokens(200_000).to_string(), "200K");
-        assert_eq!(ContextTokens(1_000_000).to_string(), "1M");
-        assert_eq!(ContextTokens(123_456).to_string(), "123456");
-        assert_eq!(ContextTokens(5).clamped(), ContextTokens::MIN);
-        assert_eq!(
-            serde_json::from_str::<ContextTokens>("50000").ok(),
-            Some(ContextTokens(ContextTokens::MIN))
-        );
     }
 }

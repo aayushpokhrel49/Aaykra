@@ -1,4 +1,5 @@
 pub mod html;
+mod mermaid;
 pub mod parser;
 mod path_range;
 mod selection;
@@ -10,6 +11,9 @@ use gpui::UnderlineStyle;
 use language::LanguageName;
 
 use log::Level;
+use mermaid::{
+    MermaidState, ParsedMarkdownMermaidDiagram, extract_mermaid_diagrams, render_mermaid_diagram,
+};
 pub use path_range::{LineCol, PathWithRange};
 use settings::Settings as _;
 use smallvec::SmallVec;
@@ -28,19 +32,21 @@ use std::time::Duration;
 
 use collections::{HashMap, HashSet};
 use gpui::{
-    AnyElement, App, BorderStyle, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Display,
-    Edges, Entity, FocusHandle, Focusable, FontStyle, FontWeight, GlobalElementId, Hitbox, Hsla,
-    Image, ImageFormat, ImageSource, KeyContext, Length, MouseButton, MouseDownEvent, MouseEvent,
-    MouseMoveEvent, MouseUpEvent, Point, ScrollHandle, Stateful, StrikethroughStyle,
-    StyleRefinement, StyledImage, StyledText, Task, TextAlign, TextLayout, TextRun, TextStyle,
-    TextStyleRefinement, WrappedLineLayout, actions, canvas, img, point, quad, relative, size,
+    AnyElement, App, BorderStyle, Bounds, ClipboardItem, CursorStyle, DispatchPhase, Edges, Entity,
+    FocusHandle, Focusable, FontStyle, FontWeight, GlobalElementId, Hitbox, Hsla, Image,
+    ImageFormat, ImageSource, InputHandler, KeyContext, Length, MouseButton, MouseDownEvent,
+    MouseEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Stateful,
+    StrikethroughStyle, StyleRefinement, StyledImage, StyledText, Subscription, Task, TextAlign,
+    TextLayout, TextRun, TextStyle, TextStyleRefinement, UTF16Selection, WrappedLineLayout,
+    actions, canvas, img, point, quad, relative, size,
 };
-use i18n::t;
-use language::{CharClassifier, Language, LanguageRegistry, ResolvedHighlights, Rope};
+use language::{
+    Bias, CharClassifier, Language, LanguageRegistry, OffsetUtf16, ResolvedHighlights, Rope,
+};
 use parser::CodeBlockMetadata;
 use parser::{
-    MarkdownEvent, MarkdownTag, MarkdownTagEnd, ParsedMetadataBlock, parse_links_and_block_quotes,
-    parse_links_only, parse_markdown_with_options,
+    MarkdownEvent, MarkdownTag, MarkdownTagEnd, ParsedMetadataBlock, parse_links_only,
+    parse_markdown_with_options,
 };
 use pulldown_cmark::{Alignment, BlockQuoteKind};
 use sum_tree::TreeMap;
@@ -50,6 +56,12 @@ use util::ResultExt;
 
 use crate::parser::CodeBlockKind;
 
+const MERMAID_MAX_ZOOM: f32 = 2.0;
+/// Zoom levels within this distance of 1.0 snap back to exactly 1.0 so users
+/// can easily return to the default size.
+const MERMAID_ZOOM_SNAP_TOLERANCE: f32 = 0.05;
+const MERMAID_ZOOM_DEBOUNCE: Duration = Duration::from_millis(300);
+
 /// A callback function that can be used to customize the style of links based on the destination URL.
 /// If the callback returns `None`, the default link style will be used.
 type LinkStyleCallback = Rc<dyn Fn(&str, &App) -> Option<TextStyleRefinement>>;
@@ -57,6 +69,9 @@ pub type CodeSpanLinkCallback = Arc<dyn Fn(&str, &App) -> Option<SharedString> +
 type UrlHoverCallback = Rc<dyn Fn(Option<SharedString>, &mut Window, &mut App)>;
 type SourceClickCallback = Box<dyn Fn(usize, usize, &mut Window, &mut App) -> bool>;
 type CheckboxToggleCallback = Rc<dyn Fn(Range<usize>, bool, &mut Window, &mut App)>;
+/// Invoked when a mermaid diagram's zoom level changes (via scroll gesture or
+/// the reset button), so a scroll container can keep the diagram anchored.
+pub type MermaidZoomCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 #[derive(Clone, Copy, Default)]
 pub struct BlockQuoteKindColors {
@@ -102,7 +117,6 @@ pub struct MarkdownStyle {
     pub link_callback: Option<LinkStyleCallback>,
     pub rule_color: Hsla,
     pub block_quote_border_color: Hsla,
-    pub block_quote_border_width: Pixels,
     pub block_quote_kind_colors: BlockQuoteKindColors,
     pub syntax: Arc<SyntaxTheme>,
     pub selection_background_color: Hsla,
@@ -119,6 +133,7 @@ pub struct MarkdownStyle {
     pub prevent_mouse_interaction: bool,
     pub table_columns_min_size: bool,
     pub soft_break_as_hard_break: bool,
+    pub rounded_images: bool,
 }
 
 impl Default for MarkdownStyle {
@@ -134,7 +149,6 @@ impl Default for MarkdownStyle {
             link_callback: None,
             rule_color: Default::default(),
             block_quote_border_color: Default::default(),
-            block_quote_border_width: px(4.),
             block_quote_kind_colors: Default::default(),
             syntax: Arc::new(SyntaxTheme::default()),
             selection_background_color: Default::default(),
@@ -149,12 +163,14 @@ impl Default for MarkdownStyle {
             prevent_mouse_interaction: false,
             table_columns_min_size: false,
             soft_break_as_hard_break: false,
+            rounded_images: true,
         }
     }
 }
 
 #[derive(Clone, Copy)]
 pub enum MarkdownFont {
+    Agent,
     Editor,
     Preview,
 }
@@ -181,6 +197,10 @@ impl MarkdownStyle {
 
         let buffer_font_weight = theme_settings.buffer_font.weight;
         let (buffer_font_size, ui_font_size) = match font {
+            MarkdownFont::Agent => (
+                theme_settings.agent_buffer_font_size(cx),
+                theme_settings.agent_ui_font_size(cx),
+            ),
             MarkdownFont::Editor => (
                 theme_settings.buffer_font_size(cx),
                 theme_settings.ui_font_size(cx),
@@ -193,10 +213,12 @@ impl MarkdownStyle {
 
         let body_font_family = match font {
             MarkdownFont::Preview => theme_settings.markdown_preview_font_family().clone(),
+            MarkdownFont::Agent => theme_settings.agent_ui_font_family().clone(),
             MarkdownFont::Editor => theme_settings.ui_font.family.clone(),
         };
         let code_font_family = match font {
             MarkdownFont::Preview => theme_settings.markdown_preview_code_font_family().clone(),
+            MarkdownFont::Agent => theme_settings.agent_buffer_font_family().clone(),
             MarkdownFont::Editor => theme_settings.buffer_font.family.clone(),
         };
 
@@ -286,19 +308,53 @@ impl MarkdownStyle {
                 }),
                 ..Default::default()
             },
-            soft_break_as_hard_break: false,
-            heading_level_styles: None,
+            soft_break_as_hard_break: matches!(font, MarkdownFont::Agent),
+            heading_level_styles: matches!(font, MarkdownFont::Agent).then_some(
+                HeadingLevelStyles {
+                    h1: Some(TextStyleRefinement {
+                        font_size: Some(rems(1.15).into()),
+                        ..Default::default()
+                    }),
+                    h2: Some(TextStyleRefinement {
+                        font_size: Some(rems(1.1).into()),
+                        ..Default::default()
+                    }),
+                    h3: Some(TextStyleRefinement {
+                        font_size: Some(rems(1.05).into()),
+                        ..Default::default()
+                    }),
+                    h4: Some(TextStyleRefinement {
+                        font_size: Some(rems(1.).into()),
+                        ..Default::default()
+                    }),
+                    h5: Some(TextStyleRefinement {
+                        font_size: Some(rems(0.95).into()),
+                        ..Default::default()
+                    }),
+                    h6: Some(TextStyleRefinement {
+                        font_size: Some(rems(0.875).into()),
+                        ..Default::default()
+                    }),
+                },
+            ),
             ..Default::default()
         };
 
         if is_preview {
-            style.with_preview_overrides(colors)
+            style.with_preview_overrides(
+                colors,
+                theme_settings.markdown_preview_heading_font_weight(),
+            )
         } else {
             style
         }
     }
 
-    fn with_preview_overrides(mut self, colors: &theme::ThemeColors) -> Self {
+    fn with_preview_overrides(
+        mut self,
+        colors: &theme::ThemeColors,
+        heading_font_weight: FontWeight,
+    ) -> Self {
         let body_font_size = rems(1.0);
         self.base_text_style.font_size = body_font_size.into();
         self.container_style.text.font_size = Some(body_font_size.into());
@@ -337,7 +393,7 @@ impl MarkdownStyle {
 
         let heading_text_style = |font_size: Rems| TextStyleRefinement {
             font_size: Some(font_size.into()),
-            font_weight: Some(FontWeight::SEMIBOLD),
+            font_weight: Some(heading_font_weight),
             line_height: Some(relative(1.25)),
             ..Default::default()
         };
@@ -355,6 +411,10 @@ impl MarkdownStyle {
 
         self.heading_border_color = Some(colors.border_variant);
 
+        // The preview should match how GitHub and browsers render images, which
+        // keep their own corners (e.g. shields.io badges).
+        self.rounded_images = false;
+
         self
     }
 
@@ -367,10 +427,66 @@ impl MarkdownStyle {
         self
     }
 
+    pub fn with_agent_buffer_font(mut self, cx: &App) -> Self {
+        let theme_settings = ThemeSettings::get_global(cx);
+        self.base_text_style.font_family = theme_settings.agent_buffer_font_family().clone();
+        self.base_text_style.font_fallbacks = theme_settings.buffer_font.fallbacks.clone();
+        self.base_text_style.font_features = theme_settings.buffer_font.features.clone();
+        self.base_text_style.font_weight = theme_settings.buffer_font.weight;
+        self
+    }
+
     pub fn with_muted_text(mut self, cx: &App) -> Self {
         let colors = cx.theme().colors();
         self.base_text_style.color = colors.text_muted;
         self
+    }
+}
+
+/// Per-diagram view state, keyed by source offset in [`Markdown::mermaid_views`].
+struct MermaidViewState {
+    /// Whether the source code is shown instead of the rendered diagram.
+    showing_code: bool,
+    /// The display scale relative to the diagram's natural size; 1.0 is 1:1.
+    zoom: f32,
+    /// Whether the user zoomed out to the fit-to-width floor. While set, the
+    /// zoom tracks the container width so the diagram stays fully visible
+    /// when the container is resized, instead of keeping a stale absolute
+    /// zoom computed against the old width.
+    zoomed_to_fit: bool,
+    /// Horizontal scroll position, used when the diagram overflows.
+    scroll_handle: ScrollHandle,
+    /// The pending debounced re-raster scheduled by the last zoom change.
+    debounce_task: Option<Task<()>>,
+    /// Overrides the scroll container width, which tests can't obtain from
+    /// the scroll handle since its bounds are only set during layout.
+    #[cfg(test)]
+    container_width_for_test: Option<Pixels>,
+}
+
+impl MermaidViewState {
+    /// The width of the diagram's scroll container as of the last layout,
+    /// if it has been laid out.
+    fn container_width(&self) -> Option<Pixels> {
+        #[cfg(test)]
+        if let Some(width) = self.container_width_for_test {
+            return Some(width);
+        }
+        Some(self.scroll_handle.bounds().size.width).filter(|width| *width > px(0.))
+    }
+}
+
+impl Default for MermaidViewState {
+    fn default() -> Self {
+        Self {
+            showing_code: false,
+            zoom: 1.0,
+            zoomed_to_fit: false,
+            scroll_handle: ScrollHandle::new(),
+            debounce_task: None,
+            #[cfg(test)]
+            container_width_for_test: None,
+        }
     }
 }
 
@@ -387,11 +503,18 @@ pub struct Markdown {
     images_by_source_offset: HashMap<usize, Arc<Image>>,
     should_reparse: bool,
     pending_parse: Option<Task<()>>,
-    parse_deferred: bool,
     focus_handle: FocusHandle,
     language_registry: Option<Arc<LanguageRegistry>>,
     fallback_code_block_language: Option<LanguageName>,
     options: MarkdownOptions,
+    mermaid_state: MermaidState,
+    _mermaid_theme_subscription: Option<Subscription>,
+    /// Per-diagram view state (current tab, zoom, scroll position, and pending
+    /// debounced re-raster) keyed by source offset. Distinct from
+    /// [`MermaidState`], which caches the rendered diagrams themselves keyed by
+    /// contents. All entries are retained against the parsed diagrams on each
+    /// reparse, so a single map keeps that bookkeeping in one place.
+    mermaid_views: HashMap<usize, MermaidViewState>,
     copied_code_blocks: HashSet<ElementId>,
     wrapped_code_blocks: HashSet<usize>,
     code_block_scroll_handles: BTreeMap<usize, ScrollHandle>,
@@ -405,10 +528,13 @@ pub struct Markdown {
 #[derive(Clone, Copy, Default)]
 pub struct MarkdownOptions {
     pub parse_links_only: bool,
-    pub parse_block_quotes: bool,
     pub parse_html: bool,
+    pub render_mermaid_diagrams: bool,
     pub parse_heading_slugs: bool,
     pub render_metadata_blocks: bool,
+    /// Defers parsing until the first [`MarkdownElement`] layout or [`Markdown::ensure_parsed`].
+    /// After parsing starts, source updates parse eagerly even when off-screen.
+    pub defer_parsing: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -436,26 +562,8 @@ pub enum CodeBlockRenderer {
         /// A function that can modify the parent container after the code block
         /// content has been appended as a child element.
         transform: Option<CodeBlockTransformFn>,
-        /// Hides the code body when it returns true, e.g. while a rendered preview replaces it.
-        hide_body: Option<CodeBlockHideFn>,
     },
 }
-
-pub type CodeBlockHideFn = Arc<dyn Fn(&CodeBlockKind, &str, &App) -> bool>;
-
-/// Drawn in place of a code block, or above it when `hide_code` is false.
-pub struct CodeBlockPreview {
-    pub element: AnyElement,
-    pub hide_code: bool,
-}
-
-type CodeBlockPreviewFn =
-    Box<dyn Fn(&CodeBlockKind, &str, &mut Window, &App) -> Option<CodeBlockPreview>>;
-
-/// Builds controls pinned to a table's top-right corner from its markdown source.
-pub type TableActionsFn = Arc<dyn Fn(&str, Range<usize>, &mut Window, &App) -> AnyElement>;
-
-pub const TABLE_GROUP: &str = "markdown-table";
 
 pub type CodeBlockRenderFn = Arc<
     dyn Fn(
@@ -567,43 +675,25 @@ impl Markdown {
         )
     }
 
-    pub fn new_with_options(
-        source: SharedString,
-        language_registry: Option<Arc<LanguageRegistry>>,
-        fallback_code_block_language: Option<LanguageName>,
-        options: MarkdownOptions,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let mut this = Self::unparsed(
-            source,
-            language_registry,
-            fallback_code_block_language,
-            options,
-            cx,
-        );
-        this.parse(cx);
-        this
-    }
-
-    /// Like [`Markdown::new`], but waits to parse until the markdown is first drawn.
+    /// Creates Markdown with [`MarkdownOptions::defer_parsing`] enabled.
     pub fn new_deferred(
-        source: SharedString,
+        source: impl Into<SharedString>,
         language_registry: Option<Arc<LanguageRegistry>>,
-        fallback_code_block_language: Option<LanguageName>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut this = Self::unparsed(
-            source,
+        Self::new_with_options(
+            source.into(),
             language_registry,
-            fallback_code_block_language,
-            MarkdownOptions::default(),
+            None,
+            MarkdownOptions {
+                defer_parsing: true,
+                ..MarkdownOptions::default()
+            },
             cx,
-        );
-        this.parse_deferred = true;
-        this
+        )
     }
 
-    fn unparsed(
+    pub fn new_with_options(
         source: SharedString,
         language_registry: Option<Arc<LanguageRegistry>>,
         fallback_code_block_language: Option<LanguageName>,
@@ -612,7 +702,16 @@ impl Markdown {
     ) -> Self {
         let focus_handle = cx.focus_handle();
 
-        Self {
+        let theme_subscription = if options.render_mermaid_diagrams {
+            Some(
+                cx.observe_global::<theme::GlobalTheme>(|this: &mut Self, cx| {
+                    this.invalidate_mermaid_cache(cx);
+                }),
+            )
+        } else {
+            None
+        };
+        let mut this = Self {
             source,
             selection: Selection::default(),
             pressed_link: None,
@@ -625,11 +724,13 @@ impl Markdown {
             images_by_source_offset: Default::default(),
             parsed_markdown: ParsedMarkdown::default(),
             pending_parse: None,
-            parse_deferred: false,
             focus_handle,
             language_registry,
             fallback_code_block_language,
             options,
+            mermaid_state: MermaidState::default(),
+            _mermaid_theme_subscription: theme_subscription,
+            mermaid_views: HashMap::default(),
             copied_code_blocks: HashSet::default(),
             wrapped_code_blocks: HashSet::default(),
             code_block_scroll_handles: BTreeMap::default(),
@@ -638,7 +739,9 @@ impl Markdown {
             context_menu_selected_markdown: None,
             search_highlights: Rc::default(),
             active_search_highlight: None,
-        }
+        };
+        this.parse(cx);
+        this
     }
 
     pub fn new_text(source: SharedString, cx: &mut Context<Self>) -> Self {
@@ -678,6 +781,167 @@ impl Markdown {
             .retain(|id, _| ids.contains(id));
     }
 
+    pub fn invalidate_mermaid_cache(&mut self, cx: &mut Context<Self>) {
+        if !self.options.render_mermaid_diagrams || self.parsed_markdown.mermaid_diagrams.is_empty()
+        {
+            return;
+        }
+
+        self.mermaid_state.clear(cx);
+        let mermaid_views = &self.mermaid_views;
+        self.mermaid_state.update(
+            &self.parsed_markdown,
+            |source_offset| {
+                mermaid_views
+                    .get(&source_offset)
+                    .map_or(1.0, |view| view.zoom)
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn is_mermaid_showing_code(&self, source_offset: usize) -> bool {
+        self.mermaid_views
+            .get(&source_offset)
+            .is_some_and(|view| view.showing_code)
+    }
+
+    pub(crate) fn toggle_mermaid_tab(&mut self, source_offset: usize) {
+        let view = self.mermaid_views.entry(source_offset).or_default();
+        view.showing_code = !view.showing_code;
+    }
+
+    pub(crate) fn mermaid_zoom_level(&self, source_offset: usize) -> f32 {
+        self.mermaid_views
+            .get(&source_offset)
+            .map_or(1.0, |view| view.zoom)
+    }
+
+    /// The smallest zoom level for a diagram: the scale that makes it span
+    /// the content width, capped at 1.0 so diagrams that already fit are
+    /// never zoomed out below their natural size. Falls back to 1.0 when the
+    /// diagram has no raster yet or the container hasn't been laid out.
+    fn mermaid_min_zoom_level(&self, source_offset: usize) -> f32 {
+        let Some(diagram) = self.parsed_markdown.mermaid_diagrams.get(&source_offset) else {
+            return 1.0;
+        };
+        let Some(natural_size) = self.mermaid_state.natural_size(&diagram.contents) else {
+            return 1.0;
+        };
+        let Some(container_width) = self
+            .mermaid_views
+            .get(&source_offset)
+            .and_then(|view| view.container_width())
+        else {
+            return 1.0;
+        };
+        if natural_size.width <= container_width {
+            return 1.0;
+        }
+        container_width / natural_size.width
+    }
+
+    pub(crate) fn set_mermaid_zoom_level(
+        &mut self,
+        source_offset: usize,
+        zoom: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let min_zoom = self.mermaid_min_zoom_level(source_offset);
+        let requested_zoom = zoom;
+        let mut zoom = zoom.clamp(min_zoom, MERMAID_MAX_ZOOM);
+        if (zoom - 1.0).abs() <= MERMAID_ZOOM_SNAP_TOLERANCE {
+            zoom = 1.0;
+        }
+        // The user zoomed out to (or past) the fit-to-width floor. From here
+        // on the zoom tracks the container width (see
+        // `effective_mermaid_zoom_level`), until the user zooms back in. A
+        // zoom landing exactly at 1.0 only sticks when it was clamped, so
+        // resetting to the natural size never turns tracking on.
+        let zoomed_to_fit = requested_zoom < min_zoom || (zoom <= min_zoom && zoom < 1.0);
+
+        let debounce_task = self.schedule_mermaid_rerasterize(source_offset, cx);
+        let view = self.mermaid_views.entry(source_offset).or_default();
+        view.zoom = zoom;
+        view.zoomed_to_fit = zoomed_to_fit;
+        view.debounce_task = Some(debounce_task);
+        cx.notify();
+    }
+
+    /// The zoom level to display a diagram at, syncing a fit-to-width zoom
+    /// with the current container width. Called at render time so that a
+    /// fully zoomed-out diagram stays stuck to the container width when the
+    /// container is resized, rather than keeping a stale absolute zoom.
+    pub(crate) fn effective_mermaid_zoom_level(
+        &mut self,
+        source_offset: usize,
+        cx: &mut Context<Self>,
+    ) -> f32 {
+        let zoom = self.mermaid_zoom_level(source_offset);
+        let zoomed_to_fit = self
+            .mermaid_views
+            .get(&source_offset)
+            .is_some_and(|view| view.zoomed_to_fit);
+        if !zoomed_to_fit {
+            return zoom;
+        }
+        let min_zoom = self.mermaid_min_zoom_level(source_offset);
+        if (min_zoom - zoom).abs() < 0.001 {
+            return zoom;
+        }
+        let debounce_task = self.schedule_mermaid_rerasterize(source_offset, cx);
+        if let Some(view) = self.mermaid_views.get_mut(&source_offset) {
+            view.zoom = min_zoom;
+            view.debounce_task = Some(debounce_task);
+        }
+        min_zoom
+    }
+
+    /// Schedules a debounced re-raster of a diagram at its current zoom.
+    /// Storing the returned task in `MermaidViewState::debounce_task`
+    /// replaces (and thereby cancels) the previous timer, debouncing the
+    /// expensive re-raster until zoom changes settle. Until then, the
+    /// existing raster is displayed scaled to the new zoom.
+    fn schedule_mermaid_rerasterize(
+        &self,
+        source_offset: usize,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(MERMAID_ZOOM_DEBOUNCE).await;
+            this.update(cx, |this, cx| {
+                if let Some(view) = this.mermaid_views.get_mut(&source_offset) {
+                    view.debounce_task = None;
+                }
+                this.rerasterize_mermaid_diagram(source_offset, cx);
+            })
+            .ok();
+        })
+    }
+
+    pub(crate) fn mermaid_scroll_handle(&mut self, source_offset: usize) -> ScrollHandle {
+        self.mermaid_views
+            .entry(source_offset)
+            .or_default()
+            .scroll_handle
+            .clone()
+    }
+
+    /// Re-rasterizes a single mermaid diagram at exactly the scale it is
+    /// displayed at, reusing the cached parsed SVG so that neither mermaid
+    /// layout nor SVG parsing is re-run. While the new raster is pending, the
+    /// previous image keeps being displayed.
+    fn rerasterize_mermaid_diagram(&mut self, source_offset: usize, cx: &mut Context<Self>) {
+        let Some(diagram) = self.parsed_markdown.mermaid_diagrams.get(&source_offset) else {
+            return;
+        };
+        let contents = diagram.contents.clone();
+        let zoom = self.mermaid_zoom_level(source_offset);
+        self.mermaid_state.rerasterize_diagram(&contents, zoom, cx);
+        cx.notify();
+    }
+
     fn clear_code_block_scroll_handles(&mut self) {
         self.code_block_scroll_handles.clear();
     }
@@ -709,11 +973,11 @@ impl Markdown {
     }
 
     pub fn is_parsing(&self) -> bool {
-        self.pending_parse.is_some() || self.parse_deferred
+        self.pending_parse.is_some()
     }
 
     pub fn scroll_to_heading_when_parsed(&mut self, slug: SharedString, cx: &mut Context<Self>) {
-        if self.pending_parse.is_some() || self.source.is_empty() {
+        if self.pending_parse.is_some() || self.options.defer_parsing || self.source.is_empty() {
             self.pending_heading_scroll = Some(slug);
         } else {
             self.scroll_to_heading(&slug, cx);
@@ -767,7 +1031,7 @@ impl Markdown {
         source_index: usize,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_parse.is_some() {
+        if self.pending_parse.is_some() || self.options.defer_parsing {
             self.pending_autoscroll = Some(source_index);
         } else {
             self.autoscroll_request = Some(source_index);
@@ -799,7 +1063,7 @@ impl Markdown {
 
     pub fn reset(&mut self, source: SharedString, cx: &mut Context<Self>) {
         if &source == self.source() {
-            if self.pending_parse.is_none() {
+            if self.pending_parse.is_none() && !self.options.defer_parsing {
                 if let Some(slug) = self.pending_heading_scroll.take() {
                     self.pending_autoscroll = None;
                     self.scroll_to_heading(&slug, cx);
@@ -825,6 +1089,7 @@ impl Markdown {
         self.parse(cx);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn parsed_markdown(&self) -> &ParsedMarkdown {
         &self.parsed_markdown
     }
@@ -963,8 +1228,26 @@ impl Markdown {
         self.context_menu_selected_markdown.as_ref()
     }
 
+    /// Starts parsing if still deferred; does not wait for completion.
+    /// Called automatically by [`MarkdownElement`] during layout.
+    pub fn ensure_parsed(&mut self, cx: &mut Context<Self>) {
+        if self.options.defer_parsing {
+            self.options.defer_parsing = false;
+            self.parse(cx);
+        }
+    }
+
+    /// Returns whether Markdown parsing or Mermaid rendering is in progress.
+    /// Unstarted deferred parsing does not count as pending.
+    pub fn has_pending_render(&self) -> bool {
+        self.pending_parse.is_some() || self.mermaid_state.has_pending_render()
+    }
+
     fn parse(&mut self, cx: &mut Context<Self>) {
-        self.parse_deferred = false;
+        if self.options.defer_parsing {
+            return;
+        }
+
         if self.source.is_empty() {
             self.should_reparse = false;
             self.pending_parse.take();
@@ -976,6 +1259,7 @@ impl Markdown {
             };
             self.active_root_block = None;
             self.images_by_source_offset.clear();
+            self.mermaid_state.clear(cx);
             cx.notify();
             cx.refresh_windows();
             return;
@@ -992,8 +1276,8 @@ impl Markdown {
     fn start_background_parse(&self, cx: &Context<Self>) -> Task<()> {
         let source = self.source.clone();
         let should_parse_links_only = self.options.parse_links_only;
-        let should_parse_block_quotes = self.options.parse_block_quotes;
         let should_parse_html = self.options.parse_html;
+        let should_render_mermaid_diagrams = self.options.render_mermaid_diagrams;
         let should_parse_heading_slugs = self.options.parse_heading_slugs;
         let should_parse_metadata_blocks = self.options.render_metadata_blocks;
         let language_registry = self.language_registry.clone();
@@ -1001,20 +1285,16 @@ impl Markdown {
 
         let parsed = cx.background_spawn(async move {
             if should_parse_links_only {
-                let events = if should_parse_block_quotes {
-                    parse_links_and_block_quotes(source.as_ref())
-                } else {
-                    parse_links_only(source.as_ref())
-                };
                 return (
                     ParsedMarkdown {
-                        events: Arc::from(events),
+                        events: Arc::from(parse_links_only(source.as_ref())),
                         source,
                         languages_by_name: TreeMap::default(),
                         languages_by_path: TreeMap::default(),
                         root_block_starts: Arc::default(),
                         html_blocks: BTreeMap::default(),
                         metadata_blocks: BTreeMap::default(),
+                        mermaid_diagrams: BTreeMap::default(),
                         heading_slugs: HashMap::default(),
                         footnote_definitions: HashMap::default(),
                         link_definition_spans: Arc::default(),
@@ -1041,13 +1321,24 @@ impl Markdown {
             let footnote_definitions = parsed.footnote_definitions;
             let link_definition_spans = parsed.link_definition_spans;
             let has_untagged_code_block = parsed.has_untagged_code_block;
+            let mermaid_diagrams = if should_render_mermaid_diagrams {
+                extract_mermaid_diagrams(&source, &events)
+            } else {
+                BTreeMap::default()
+            };
             let mut images_by_source_offset = HashMap::default();
             let mut languages_by_name = TreeMap::default();
             let mut languages_by_path = TreeMap::default();
             let mut fallback_code_block_language = None;
             if let Some(registry) = language_registry.as_ref() {
                 for name in language_names {
-                    if let Ok(language) = registry.language_for_name_or_extension(&name).await {
+                    let mut language = registry.language_for_name_or_extension(&name).await;
+                    if language.is_err()
+                        && let Some((first_word, _)) = name.split_once(char::is_whitespace)
+                    {
+                        language = registry.language_for_name_or_extension(first_word).await;
+                    }
+                    if let Ok(language) = language {
                         languages_by_name.insert(name, language);
                     }
                 }
@@ -1100,6 +1391,7 @@ impl Markdown {
                 root_block_starts: Arc::from(root_block_starts),
                 html_blocks,
                 metadata_blocks,
+                mermaid_diagrams,
                 heading_slugs,
                 footnote_definitions,
                 link_definition_spans: Arc::from(link_definition_spans),
@@ -1120,6 +1412,24 @@ impl Markdown {
                     block_index >= this.parsed_markdown.root_block_starts.len()
                 }) {
                     this.active_root_block = None;
+                }
+                if this.options.render_mermaid_diagrams {
+                    let parsed_markdown = this.parsed_markdown.clone();
+                    this.mermaid_views
+                        .retain(|offset, _| parsed_markdown.mermaid_diagrams.contains_key(offset));
+                    let mermaid_views = &this.mermaid_views;
+                    this.mermaid_state.update(
+                        &parsed_markdown,
+                        |source_offset| {
+                            mermaid_views
+                                .get(&source_offset)
+                                .map_or(1.0, |view| view.zoom)
+                        },
+                        cx,
+                    );
+                } else {
+                    this.mermaid_state.clear(cx);
+                    this.mermaid_views.clear();
                 }
                 this.pending_parse.take();
                 if this.should_reparse {
@@ -1230,6 +1540,7 @@ pub struct ParsedMarkdown {
     pub root_block_starts: Arc<[usize]>,
     pub(crate) html_blocks: BTreeMap<usize, html::html_parser::ParsedHtmlBlock>,
     pub(crate) metadata_blocks: BTreeMap<usize, ParsedMetadataBlock>,
+    pub(crate) mermaid_diagrams: BTreeMap<usize, ParsedMarkdownMermaidDiagram>,
     pub heading_slugs: HashMap<SharedString, usize>,
     pub footnote_definitions: HashMap<SharedString, usize>,
     pub(crate) link_definition_spans: Arc<[Range<usize>]>,
@@ -1237,7 +1548,10 @@ pub struct ParsedMarkdown {
     pub(crate) code_block_highlights: Arc<CodeBlockHighlights>,
 }
 
-pub(crate) type CodeBlockHighlights = HashMap<usize, ResolvedHighlights>;
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct MarkdownEventIndex(usize);
+
+pub(crate) type CodeBlockHighlights = HashMap<MarkdownEventIndex, ResolvedHighlights>;
 
 impl ParsedMarkdown {
     pub fn source(&self) -> &SharedString {
@@ -1250,6 +1564,36 @@ impl ParsedMarkdown {
 
     pub fn root_block_starts(&self) -> &Arc<[usize]> {
         &self.root_block_starts
+    }
+
+    /// The source offset of the first block that renders anything. Leading blank lines and
+    /// HTML blocks that render nothing (such as a comment) come before it, so this is the
+    /// block that sits at the top of the rendered markdown.
+    fn first_rendered_block_start(&self) -> usize {
+        let mut in_empty_html_block = false;
+        for (range, event) in self.events.iter() {
+            match event {
+                MarkdownEvent::RootStart | MarkdownEvent::RootEnd(_) => {}
+                MarkdownEvent::Start(MarkdownTag::HtmlBlock) => {
+                    in_empty_html_block = match self.html_blocks.get(&range.start) {
+                        Some(block) => block.children.is_empty(),
+                        None => {
+                            let html = self.source[range.clone()].trim();
+                            html.starts_with("<!--") && html.ends_with("-->")
+                        }
+                    };
+                    if !in_empty_html_block {
+                        return range.start;
+                    }
+                }
+                MarkdownEvent::End(MarkdownTagEnd::HtmlBlock) if in_empty_html_block => {
+                    in_empty_html_block = false;
+                }
+                _ if in_empty_html_block => {}
+                _ => return range.start,
+            }
+        }
+        0
     }
 
     fn non_rendered_source_ranges(&self) -> Vec<Range<usize>> {
@@ -1361,15 +1705,20 @@ impl ParsedMarkdown {
 
 struct PendingCodeBlock<'a> {
     language: Arc<Language>,
-    texts: Vec<(Range<usize>, &'a str)>,
+    texts: Vec<(MarkdownEventIndex, &'a str)>,
 }
 
 fn compute_code_block_highlights(parsed: &ParsedMarkdown) -> CodeBlockHighlights {
     let mut code_block_highlights = CodeBlockHighlights::default();
     let mut pending_block: Option<PendingCodeBlock> = None;
-    for (range, event) in parsed.events.iter() {
+    for (event_index, (range, event)) in parsed.events.iter().enumerate() {
+        let event_index = MarkdownEventIndex(event_index);
         match event {
             MarkdownEvent::Start(MarkdownTag::CodeBlock { kind, .. }) => {
+                if parsed.mermaid_diagrams.contains_key(&range.start) {
+                    pending_block = None;
+                    continue;
+                }
                 pending_block = parsed
                     .code_block_language(kind)
                     .map(|language| PendingCodeBlock {
@@ -1386,12 +1735,12 @@ fn compute_code_block_highlights(parsed: &ParsedMarkdown) -> CodeBlockHighlights
                 if let Some(block) = &mut pending_block {
                     block
                         .texts
-                        .push((range.clone(), &parsed.source[range.clone()]));
+                        .push((event_index, &parsed.source[range.clone()]));
                 }
             }
             MarkdownEvent::SubstitutedText(text) => {
                 if let Some(block) = &mut pending_block {
-                    block.texts.push((range.clone(), text.as_str()));
+                    block.texts.push((event_index, text.as_str()));
                 }
             }
             _ => {}
@@ -1401,6 +1750,13 @@ fn compute_code_block_highlights(parsed: &ParsedMarkdown) -> CodeBlockHighlights
 }
 
 fn highlight_code_block(block: PendingCodeBlock, code_block_highlights: &mut CodeBlockHighlights) {
+    if let [(event_index, text)] = block.texts.as_slice() {
+        let resolved = block.language.highlight_text_resolved(*text, 0..text.len());
+        if !resolved.runs.is_empty() {
+            code_block_highlights.insert(*event_index, resolved);
+        }
+        return;
+    }
     let mut combined = String::new();
     let mut text_offsets = Vec::with_capacity(block.texts.len());
     for (_, text) in &block.texts {
@@ -1409,16 +1765,12 @@ fn highlight_code_block(block: PendingCodeBlock, code_block_highlights: &mut Cod
     }
     let resolved = block
         .language
-        .highlight_text_resolved(&Rope::from(combined.as_str()), 0..combined.len());
+        .highlight_text_resolved(combined.as_str(), 0..combined.len());
     if resolved.runs.is_empty() {
         return;
     }
-    if let [(source_range, _)] = block.texts.as_slice() {
-        code_block_highlights.insert(source_range.start, resolved);
-        return;
-    }
     let mut runs = resolved.runs.iter().peekable();
-    for ((source_range, text), text_offset) in block.texts.iter().zip(text_offsets) {
+    for ((event_index, text), text_offset) in block.texts.iter().zip(text_offsets) {
         let text_end = text_offset + text.len();
         let mut text_runs = Vec::new();
         while let Some((run_range, highlight_id)) = runs.peek() {
@@ -1437,7 +1789,7 @@ fn highlight_code_block(block: PendingCodeBlock, code_block_highlights: &mut Cod
         }
         if !text_runs.is_empty() {
             code_block_highlights.insert(
-                source_range.start,
+                *event_index,
                 ResolvedHighlights {
                     sources: resolved.sources.clone(),
                     runs: text_runs.into(),
@@ -1459,16 +1811,21 @@ pub struct MarkdownElement {
     markdown: Entity<Markdown>,
     style: MarkdownStyle,
     code_block_renderer: CodeBlockRenderer,
-    code_block_preview: Option<CodeBlockPreviewFn>,
-    table_actions: Option<TableActionsFn>,
+    input_focus_handle: Option<FocusHandle>,
     on_url_click: Option<Rc<dyn Fn(SharedString, &mut Window, &mut App)>>,
     on_url_hover: Option<UrlHoverCallback>,
     code_span_link: Option<CodeSpanLinkCallback>,
     on_source_click: Option<SourceClickCallback>,
     on_checkbox_toggle: Option<CheckboxToggleCallback>,
+    on_mermaid_zoom: Option<MermaidZoomCallback>,
     image_resolver: Option<Box<dyn Fn(&str, &App) -> Option<ImageSource>>>,
     show_root_block_markers: bool,
     autoscroll: AutoscrollBehavior,
+    /// Test-only hook to observe the laid-out text when this element is
+    /// rendered beneath a view, where the layout state isn't otherwise
+    /// reachable.
+    #[cfg(test)]
+    on_render: Option<Box<dyn Fn(RenderedText)>>,
 }
 
 impl MarkdownElement {
@@ -1481,16 +1838,18 @@ impl MarkdownElement {
                 wrap_button_visibility: WrapButtonVisibility::Hidden,
                 border: false,
             },
-            code_block_preview: None,
-            table_actions: None,
+            input_focus_handle: None,
             on_url_click: None,
             on_url_hover: None,
             code_span_link: None,
             on_source_click: None,
             on_checkbox_toggle: None,
+            on_mermaid_zoom: None,
             image_resolver: None,
             show_root_block_markers: false,
             autoscroll: AutoscrollBehavior::Propagate,
+            #[cfg(test)]
+            on_render: None,
         }
     }
 
@@ -1520,21 +1879,19 @@ impl MarkdownElement {
         self
     }
 
-    pub fn code_block_preview(
-        mut self,
-        preview: impl Fn(&CodeBlockKind, &str, &mut Window, &App) -> Option<CodeBlockPreview> + 'static,
-    ) -> Self {
-        self.code_block_preview = Some(Box::new(preview));
-        self
-    }
-
-    pub fn table_actions(mut self, actions: TableActionsFn) -> Self {
-        self.table_actions = Some(actions);
+    pub fn input_focus_handle(mut self, focus_handle: FocusHandle) -> Self {
+        self.input_focus_handle = Some(focus_handle);
         self
     }
 
     /// Registers a test-only callback invoked with the laid-out text each
     /// time this element runs layout.
+    #[cfg(test)]
+    pub(crate) fn on_render(mut self, callback: impl Fn(RenderedText) + 'static) -> Self {
+        self.on_render = Some(Box::new(callback));
+        self
+    }
+
     pub fn on_url_click(
         mut self,
         handler: impl Fn(SharedString, &mut Window, &mut App) + 'static,
@@ -1572,6 +1929,14 @@ impl MarkdownElement {
         handler: impl Fn(Range<usize>, bool, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_checkbox_toggle = Some(Rc::new(handler));
+        self
+    }
+
+    /// Registers a callback invoked when a mermaid diagram's zoom level changes.
+    /// Consumers that scroll the markdown can use this to keep the diagram's
+    /// position anchored while it grows or shrinks.
+    pub fn on_mermaid_zoom(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_mermaid_zoom = Some(Rc::new(handler));
         self
     }
 
@@ -1654,7 +2019,11 @@ impl MarkdownElement {
         let fallback_opens_image_url = enclosing_link_url.is_none();
 
         let image_element = {
-            let wrapper = div().id(("markdown-image-link", range.start)).min_w_0();
+            let image_start = range.start;
+            let wrapper = div()
+                .id(("markdown-image-link", range.start))
+                .debug_selector(move || format!("markdown_image_{image_start}"))
+                .min_w_0();
             let wrapper = if !self.style.prevent_mouse_interaction
                 && let Some(url) = enclosing_link_url
             {
@@ -1698,7 +2067,7 @@ impl MarkdownElement {
                     .id(("markdown-image", range.start))
                     .min_w_0()
                     .max_w_full()
-                    .rounded_md()
+                    .when(self.style.rounded_images, |this| this.rounded_md())
                     .mr_1()
                     .mb_1()
                     .when_some(height, |this, height| this.h(height))
@@ -1806,11 +2175,11 @@ impl MarkdownElement {
 
         let header = kind.map(|kind| {
             let (icon_name, label) = match kind {
-                BlockQuoteKind::Note => (IconName::Info, t!("Note")),
-                BlockQuoteKind::Tip => (IconName::Sparkle, t!("Tip")),
-                BlockQuoteKind::Important => (IconName::Chat, t!("Important")),
-                BlockQuoteKind::Warning => (IconName::Warning, t!("Warning")),
-                BlockQuoteKind::Caution => (IconName::Stop, t!("Caution")),
+                BlockQuoteKind::Note => (IconName::Info, "Note"),
+                BlockQuoteKind::Tip => (IconName::Sparkle, "Tip"),
+                BlockQuoteKind::Important => (IconName::Chat, "Important"),
+                BlockQuoteKind::Warning => (IconName::Warning, "Warning"),
+                BlockQuoteKind::Caution => (IconName::Stop, "Caution"),
             };
             h_flex()
                 .gap_1()
@@ -1832,7 +2201,7 @@ impl MarkdownElement {
         let block_div = div()
             .pl_4()
             .mb(self.style.paragraph_spacing)
-            .border_l(self.style.block_quote_border_width)
+            .border_l_4()
             .border_color(border_color);
         let block_div = match header {
             Some(header) => block_div.child(header),
@@ -1976,8 +2345,7 @@ impl MarkdownElement {
             range,
             markdown_end,
         );
-        // Without `w_0`, text doesn't wrap to the width of the container.
-        builder.push_div(div().flex_1().w_0(), range, markdown_end);
+        builder.push_div(div().flex_1().min_w_0(), range, markdown_end);
     }
 
     fn pop_markdown_list_item(&self, builder: &mut MarkdownElementBuilder) {
@@ -2223,9 +2591,14 @@ impl MarkdownElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<()> {
-        let autoscroll_index = self
-            .markdown
-            .update(cx, |markdown, _| markdown.autoscroll_request.take())?;
+        let autoscroll_index = self.markdown.update(cx, |markdown, _| {
+            let source_index = markdown.autoscroll_request?;
+            if markdown.has_pending_render() {
+                return None;
+            }
+            markdown.autoscroll_request = None;
+            Some(source_index)
+        })?;
         let (position, line_height) = rendered_text.position_for_source_index(autoscroll_index)?;
 
         match &self.autoscroll {
@@ -2306,9 +2679,9 @@ impl Element for MarkdownElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
-        if self.markdown.read(cx).parse_deferred {
-            self.markdown.update(cx, |markdown, cx| markdown.parse(cx));
-        }
+        self.markdown
+            .update(cx, |markdown, cx| markdown.ensure_parsed(cx));
+
         let highlights = {
             let markdown = self.markdown.read(cx);
             let colors = cx.theme().colors();
@@ -2327,12 +2700,15 @@ impl Element for MarkdownElement {
                 next_search_highlight_ix: 0,
             }
         };
-        let (parsed_markdown, images, active_root_block) = {
+
+        let (parsed_markdown, images, active_root_block, render_mermaid_diagrams, mermaid_state) = {
             let markdown = self.markdown.read(cx);
             (
                 markdown.parsed_markdown.clone(),
                 markdown.images_by_source_offset.clone(),
                 markdown.active_root_block,
+                markdown.options.render_mermaid_diagrams,
+                markdown.mermaid_state.clone(),
             )
         };
         let mut builder = MarkdownElementBuilder::new(
@@ -2340,7 +2716,7 @@ impl Element for MarkdownElement {
             self.style.base_text_style.clone(),
             self.style.syntax.clone(),
             highlights,
-            parsed_markdown.code_block_highlights.clone(),
+            parsed_markdown.first_rendered_block_start(),
         );
         let markdown_end = if let Some(last) = parsed_markdown.events.last() {
             last.0.end
@@ -2348,11 +2724,14 @@ impl Element for MarkdownElement {
             0
         };
         let mut code_block_ids = HashSet::default();
+        let mut current_code_block_text = None;
 
         let mut current_img_block_range: Option<Range<usize>> = None;
         let mut handled_html_block = false;
+        let mut rendered_mermaid_block = false;
         let mut rendered_metadata_block = false;
         for (index, (range, event)) in parsed_markdown.events.iter().enumerate() {
+            let event_index = MarkdownEventIndex(index);
             // Skip alt text for images that rendered
             if let Some(current_img_block_range) = &current_img_block_range
                 && current_img_block_range.end > range.end
@@ -2366,6 +2745,13 @@ impl Element for MarkdownElement {
                 } else {
                     continue;
                 }
+            }
+
+            if rendered_mermaid_block {
+                if matches!(event, MarkdownEvent::End(MarkdownTagEnd::CodeBlock)) {
+                    rendered_mermaid_block = false;
+                }
+                continue;
             }
 
             if rendered_metadata_block {
@@ -2458,7 +2844,55 @@ impl Element for MarkdownElement {
                                 markdown_end,
                             );
                         }
-                        MarkdownTag::CodeBlock { kind, metadata } => {
+                        MarkdownTag::CodeBlock { kind, .. } => {
+                            if render_mermaid_diagrams
+                                && let Some(mermaid_diagram) =
+                                    parsed_markdown.mermaid_diagrams.get(&range.start)
+                            {
+                                let (showing_code, zoom) =
+                                    self.markdown.update(cx, |markdown, cx| {
+                                        (
+                                            markdown.is_mermaid_showing_code(range.start),
+                                            markdown.effective_mermaid_zoom_level(range.start, cx),
+                                        )
+                                    });
+                                let copy_button_visibility = match &self.code_block_renderer {
+                                    CodeBlockRenderer::Default {
+                                        copy_button_visibility,
+                                        ..
+                                    } => *copy_button_visibility,
+                                    _ => CopyButtonVisibility::VisibleOnHover,
+                                };
+                                builder.push_sourced_element(
+                                    mermaid_diagram.content_range.clone(),
+                                    render_mermaid_diagram(
+                                        mermaid_diagram,
+                                        &mermaid_state,
+                                        &self.style,
+                                        self.markdown.clone(),
+                                        range.start,
+                                        showing_code,
+                                        zoom,
+                                        copy_button_visibility,
+                                        self.on_mermaid_zoom.clone(),
+                                        window,
+                                        cx,
+                                    ),
+                                );
+                                rendered_mermaid_block = true;
+                                continue;
+                            }
+
+                            current_code_block_text = match &self.code_block_renderer {
+                                CodeBlockRenderer::Default {
+                                    copy_button_visibility,
+                                    ..
+                                } if *copy_button_visibility != CopyButtonVisibility::Hidden => {
+                                    Some(String::new())
+                                }
+                                _ => None,
+                            };
+
                             let language = parsed_markdown.code_block_language(kind);
 
                             let is_indented = matches!(kind, CodeBlockKind::Indented);
@@ -2476,10 +2910,26 @@ impl Element for MarkdownElement {
                             match (&self.code_block_renderer, is_indented) {
                                 (CodeBlockRenderer::Default { .. }, _) | (_, true) => {
                                     // This is a parent container that we can position the copy button inside.
-                                    let parent_container =
-                                        div().group("code_block").relative().w_full();
+                                    let mut parent_container = div()
+                                        .group("code_block")
+                                        .relative()
+                                        .w_full()
+                                        .when(scroll_handle.is_some(), |this| this.rounded_lg());
 
-                                    let mut parent_container: AnyDiv = if let Some(scroll_handle) =
+                                    if let CodeBlockRenderer::Default { border: true, .. } =
+                                        &self.code_block_renderer
+                                    {
+                                        parent_container = parent_container
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(cx.theme().colors().border_variant);
+                                    }
+
+                                    // Styles must be final before `custom_scrollbars`, which reads the
+                                    // corner radii and borders to round the scrollbar track.
+                                    parent_container.style().refine(&self.style.code_block);
+
+                                    let parent_container: AnyDiv = if let Some(scroll_handle) =
                                         scroll_handle.as_ref()
                                     {
                                         let scrollbars = Scrollbars::new(ScrollAxes::Horizontal)
@@ -2491,40 +2941,18 @@ impl Element for MarkdownElement {
                                             )
                                             .notify_content();
 
+                                        let mut parent_container = parent_container
+                                            .custom_scrollbars(scrollbars, window, cx);
+                                        // Keep the code block's padding over the space reserved for the scrollbar track.
                                         parent_container
-                                            .rounded_lg()
-                                            .custom_scrollbars(scrollbars, window, cx)
-                                            .into()
+                                            .style()
+                                            .padding
+                                            .refine(&self.style.code_block.padding);
+                                        parent_container.into()
                                     } else {
                                         parent_container.into()
                                     };
 
-                                    if let CodeBlockRenderer::Default { border: true, .. } =
-                                        &self.code_block_renderer
-                                    {
-                                        parent_container = parent_container
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(cx.theme().colors().border_variant);
-                                    }
-
-                                    parent_container.style().refine(&self.style.code_block);
-                                    let preview = self
-                                        .code_block_preview
-                                        .as_ref()
-                                        .filter(|_| !is_indented)
-                                        .and_then(|preview| {
-                                            let code = parsed_markdown
-                                                .source()
-                                                .get(metadata.content_range.clone())
-                                                .unwrap_or_default();
-                                            preview(kind, code, window, cx)
-                                        });
-                                    let hide_code =
-                                        preview.as_ref().is_some_and(|preview| preview.hide_code);
-                                    if let Some(preview) = preview {
-                                        parent_container.extend([preview.element]);
-                                    }
                                     builder.push_div(parent_container, range, markdown_end);
 
                                     let code_block = div()
@@ -2540,56 +2968,13 @@ impl Element for MarkdownElement {
                                             } else {
                                                 code_block.w_full()
                                             }
-                                        })
-                                        // Last, because the scrolling setup above sets the display too.
-                                        .when(hide_code, |code_block| code_block.hidden());
-
-                                    builder.push_text_style(self.style.code_block.text.to_owned());
-                                    builder.push_code_block(language);
-                                    builder.push_div(code_block, range, markdown_end);
-                                }
-                                (CodeBlockRenderer::Custom {
-                                    render, hide_body, ..
-                                }, _) => {
-                                    let parent_container = render(
-                                        kind,
-                                        &parsed_markdown,
-                                        range.clone(),
-                                        metadata.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                    builder.push_div(parent_container, range, markdown_end);
-
-                                    let mut code_block =
-                                        div().id(("code-block", range.start)).map(|code_block| {
-                                            if let Some(scroll_handle) = scroll_handle.as_ref() {
-                                                code_block
-                                                    .flex()
-                                                    .overflow_x_scroll()
-                                                    .restrict_scroll_to_axis()
-                                                    .track_scroll(scroll_handle)
-                                            } else {
-                                                code_block.w_full()
-                                            }
                                         });
-                                    // A custom renderer draws the frame, so the style shapes the body.
-                                    code_block.style().refine(&self.style.code_block);
-                                    let code = parsed_markdown
-                                        .source()
-                                        .get(metadata.content_range.clone())
-                                        .unwrap_or_default();
-                                    if hide_body
-                                        .as_ref()
-                                        .is_some_and(|hide_body| hide_body(kind, code, cx))
-                                    {
-                                        code_block = code_block.hidden();
-                                    }
 
                                     builder.push_text_style(self.style.code_block.text.to_owned());
                                     builder.push_code_block(language);
                                     builder.push_div(code_block, range, markdown_end);
                                 }
+                                (CodeBlockRenderer::Custom { .. }, _) => {}
                             }
                         }
                         MarkdownTag::HtmlBlock => {
@@ -2621,21 +3006,31 @@ impl Element for MarkdownElement {
                                 )
                                 .fill();
 
-                                if let Some(on_toggle) = self.on_checkbox_toggle.clone() {
+                                let checkbox = if let Some(on_toggle) =
+                                    self.on_checkbox_toggle.clone()
+                                {
                                     let task_source_range = task_range.clone();
-                                    checkbox
-                                        .on_click(move |_state, window, cx| {
-                                            on_toggle(
-                                                task_source_range.clone(),
-                                                !checked,
-                                                window,
-                                                cx,
-                                            );
-                                        })
-                                        .into_any_element()
+                                    checkbox.on_click(move |_state, window, cx| {
+                                        on_toggle(task_source_range.clone(), !checked, window, cx);
+                                    })
                                 } else {
-                                    checkbox.visualization_only(true).into_any_element()
-                                }
+                                    checkbox.visualization_only(true)
+                                };
+
+                                let line_height = self
+                                    .style
+                                    .paragraph_line_height
+                                    .to_pixels(builder.text_style().font_size, window.rem_size());
+                                // List items top-align their bullet, which suits text bullets
+                                // but leaves the taller checkbox sitting above the text.
+                                // Centering it in a slot one line tall aligns it with the
+                                // first line, even when the item wraps.
+                                div()
+                                    .h(line_height)
+                                    .flex()
+                                    .items_center()
+                                    .child(checkbox)
+                                    .into_any_element()
                             } else if let Some(bullet_index) = builder.next_bullet_index() {
                                 div().child(format!("{}.", bullet_index)).into_any_element()
                             } else {
@@ -2649,7 +3044,6 @@ impl Element for MarkdownElement {
                         }),
                         MarkdownTag::Strong => builder.push_text_style(TextStyleRefinement {
                             font_weight: Some(FontWeight::BOLD),
-                            color: Some(cx.theme().colors().text),
                             ..Default::default()
                         }),
                         MarkdownTag::Strikethrough => {
@@ -2719,29 +3113,10 @@ impl Element for MarkdownElement {
                             }
                         }
                         MarkdownTag::Table(alignments) => {
-                            builder.table.start(alignments.clone(), range.clone());
-                            let table_bounds = Rc::new(Cell::new(None));
-                            builder.table.bounds = Some(table_bounds.clone());
+                            builder.table.start(alignments.clone());
 
                             let column_count = alignments.len();
-                            builder.push_div(div().flex().relative(), range, markdown_end);
-                            builder.modify_current_div(|el| {
-                                el.child(
-                                    canvas(
-                                        move |bounds, _, _| table_bounds.set(Some(bounds)),
-                                        |_, _, _, _| {},
-                                    )
-                                    .absolute()
-                                    .size_full(),
-                                )
-                            });
-                            if self.table_actions.is_some() {
-                                builder.push_div(
-                                    div().flex().relative().min_w_0().group(TABLE_GROUP),
-                                    range,
-                                    markdown_end,
-                                );
-                            }
+                            builder.push_div(div().flex(), range, markdown_end);
                             builder.push_div(
                                 div()
                                     .id(("table", range.start))
@@ -2781,6 +3156,7 @@ impl Element for MarkdownElement {
                             builder.table.start_row();
                         }
                         MarkdownTag::TableCell => {
+                            builder.table.start_cell();
                             let is_header = builder.table.in_head;
                             let row_index = builder.table.row_index;
                             let col_index = builder.table.col_index;
@@ -2790,6 +3166,13 @@ impl Element for MarkdownElement {
                                 .unwrap_or(self.style.base_text_style.text_align);
 
                             let mut cell_div = div()
+                                .debug_selector(|| {
+                                    if is_header {
+                                        format!("markdown_table_header_cell_{col_index}")
+                                    } else {
+                                        format!("markdown_table_cell_{row_index}_{col_index}")
+                                    }
+                                })
                                 .flex()
                                 .flex_col()
                                 .h_full()
@@ -2851,6 +3234,8 @@ impl Element for MarkdownElement {
                         builder.pop_code_block();
                         builder.pop_text_style();
 
+                        let code = current_code_block_text.take().unwrap_or_default();
+
                         if let CodeBlockRenderer::Default {
                             copy_button_visibility,
                             wrap_button_visibility,
@@ -2862,14 +3247,6 @@ impl Element for MarkdownElement {
                             let copy_button_visibility = *copy_button_visibility;
                             let wrap_button_visibility = *wrap_button_visibility;
                             builder.modify_current_div(|el| {
-                                let content_range = parser::extract_code_block_content_range(
-                                    &parsed_markdown.source()[range.clone()],
-                                );
-                                let content_range = content_range.start + range.start
-                                    ..content_range.end + range.start;
-
-                                let code = parsed_markdown.source()[content_range].to_string();
-
                                 let any_hover = copy_button_visibility
                                     == CopyButtonVisibility::VisibleOnHover
                                     || wrap_button_visibility
@@ -2881,6 +3258,9 @@ impl Element for MarkdownElement {
                                 let use_hover = any_hover && !any_always;
 
                                 let button_row = h_flex()
+                                    .debug_selector(|| {
+                                        format!("markdown_code_block_buttons_{}", range.end)
+                                    })
                                     .gap_0p5()
                                     .absolute()
                                     .bg(cx.theme().colors().editor_background)
@@ -2943,13 +3323,6 @@ impl Element for MarkdownElement {
                     }
                     MarkdownTagEnd::Table => {
                         builder.pop_div();
-                        if let Some(actions) = &self.table_actions {
-                            let range = builder.table.range.clone();
-                            let source = table_markdown(&parsed_markdown.source, range.clone());
-                            let element = actions(&source, range, window, cx);
-                            builder.modify_current_div(|el| el.child(element));
-                            builder.pop_div();
-                        }
                         builder.pop_div();
                         builder.table.end();
                     }
@@ -2975,10 +3348,25 @@ impl Element for MarkdownElement {
                     _ => log::debug!("unsupported markdown tag end: {:?}", tag),
                 },
                 MarkdownEvent::Text => {
-                    builder.push_text(&parsed_markdown.source[range.clone()], range.clone());
+                    let text = &parsed_markdown.source[range.clone()];
+                    if let Some(current_code_block_text) = &mut current_code_block_text {
+                        current_code_block_text.push_str(text);
+                    }
+                    builder.push_highlighted_text(
+                        text,
+                        range.clone(),
+                        parsed_markdown.code_block_highlights.get(&event_index),
+                    );
                 }
                 MarkdownEvent::SubstitutedText(text) => {
-                    builder.push_text(text, range.clone());
+                    if let Some(current_code_block_text) = &mut current_code_block_text {
+                        current_code_block_text.push_str(text);
+                    }
+                    builder.push_highlighted_text(
+                        text,
+                        range.clone(),
+                        parsed_markdown.code_block_highlights.get(&event_index),
+                    );
                 }
                 MarkdownEvent::Code => {
                     self.push_markdown_code_span(
@@ -3068,6 +3456,10 @@ impl Element for MarkdownElement {
                 .update(cx, |markdown, _| markdown.clear_code_block_scroll_handles());
         }
         let mut rendered_markdown = builder.build();
+        #[cfg(test)]
+        if let Some(on_render) = self.on_render.as_ref() {
+            on_render(rendered_markdown.text.clone());
+        }
         let child_layout_id = rendered_markdown.element.request_layout(window, cx);
         let layout_id = window.request_layout(gpui::Style::default(), [child_layout_id], cx);
         (layout_id, rendered_markdown)
@@ -3105,6 +3497,23 @@ impl Element for MarkdownElement {
         let mut context = KeyContext::default();
         context.add("Markdown");
         window.set_key_context(context);
+
+        let markdown_focus_handle = self.markdown.read(cx).focus_handle.clone();
+        let input_focus_handle = if markdown_focus_handle.is_focused(window) {
+            Some(markdown_focus_handle)
+        } else {
+            self.input_focus_handle
+                .clone()
+                .filter(|focus_handle| focus_handle.is_focused(window))
+        };
+        if let Some(input_focus_handle) = input_focus_handle {
+            window.handle_input(
+                &input_focus_handle,
+                MarkdownInputHandler::new(self.markdown.clone(), rendered_markdown.text.clone()),
+                cx,
+            );
+        }
+
         window.on_action(std::any::TypeId::of::<crate::Copy>(), {
             let entity = self.markdown.clone();
             let text = rendered_markdown.text.clone();
@@ -3157,15 +3566,15 @@ fn image_fallback_element(
         .filter(|alt| !alt.is_empty())
         .unwrap_or_else(|| dest_url.clone());
 
-    let label = t!("Failed to Load: {label}", label = link_label);
+    let label = format!("Failed to Load: {link_label}");
 
     div()
         .id("image-fallback")
         .min_w_0()
         .child(Label::new(label).color(Color::Warning).underline())
-        .tooltip(Tooltip::text(t!(
-            "Image failed to load. Open `aaykra: log` for more details."
-        )))
+        .tooltip(Tooltip::text(
+            "Image failed to load. Open `zed: log` for more details.",
+        ))
         .when(open_image_url_on_click, |this| {
             this.cursor_pointer()
                 .on_click(move |_, _, cx| cx.open_url(&dest_url))
@@ -3233,9 +3642,9 @@ fn render_wrap_code_block_button(
     markdown: Entity<Markdown>,
 ) -> impl IntoElement {
     let (icon, tooltip) = if is_wrapped {
-        (IconName::TextUnwrap, t!("Unwrap Content"))
+        (IconName::TextUnwrap, "Unwrap Content")
     } else {
-        (IconName::TextWrap, t!("Wrap Content"))
+        (IconName::TextWrap, "Wrap Content")
     };
     let button_id = ElementId::NamedChild(
         Arc::new(ElementId::from(("wrap-code-block", markdown.entity_id()))),
@@ -3293,14 +3702,6 @@ fn render_copy_code_block_button(
     })
 }
 
-impl IntoElement for MarkdownElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 pub enum AnyDiv {
     Div(Div),
     Stateful(Stateful<Div>),
@@ -3348,47 +3749,25 @@ impl ParentElement for AnyDiv {
 #[derive(Default)]
 struct TableState {
     alignments: Vec<Alignment>,
-    range: Range<usize>,
-    bounds: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
     in_head: bool,
+    in_cell: bool,
     row_index: usize,
     col_index: usize,
 }
 
-/// A table's source without the indentation or quote markers of the block that holds it.
-fn table_markdown(source: &str, range: Range<usize>) -> String {
-    let Some(table) = source.get(range.clone()) else {
-        return String::new();
-    };
-    let line_start = source[..range.start]
-        .rfind('\n')
-        .map_or(0, |index| index + 1);
-    let quoted = source[line_start..range.start].contains('>');
-    table
-        .trim_end()
-        .lines()
-        .map(|line| {
-            line.trim_start_matches(|character: char| {
-                character.is_whitespace() || (quoted && character == '>')
-            })
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 impl TableState {
-    fn start(&mut self, alignments: Vec<Alignment>, range: Range<usize>) {
+    fn start(&mut self, alignments: Vec<Alignment>) {
         self.alignments = alignments;
-        self.range = range;
         self.in_head = false;
+        self.in_cell = false;
         self.row_index = 0;
         self.col_index = 0;
     }
 
     fn end(&mut self) {
         self.alignments.clear();
-        self.bounds = None;
         self.in_head = false;
+        self.in_cell = false;
         self.row_index = 0;
         self.col_index = 0;
     }
@@ -3409,7 +3788,12 @@ impl TableState {
         self.row_index += 1;
     }
 
+    fn start_cell(&mut self) {
+        self.in_cell = true;
+    }
+
     fn end_cell(&mut self) {
+        self.in_cell = false;
         self.col_index += 1;
     }
 
@@ -3465,12 +3849,13 @@ struct MarkdownElementBuilder {
     rendered_image_links: Vec<RenderedImageLink>,
     rendered_footnote_refs: Vec<RenderedFootnoteRef>,
     current_source_index: usize,
+    /// The source offset of the first rendered block, whose top margin is removed.
+    first_block_start: usize,
     html_comment: bool,
     rendered_footnote_separator: bool,
     base_text_style: TextStyle,
     text_style_stack: Vec<TextStyleRefinement>,
     code_block_stack: Vec<Option<Arc<Language>>>,
-    code_block_highlights: Arc<CodeBlockHighlights>,
     link_depth: usize,
     list_stack: Vec<ListStackEntry>,
     table: TableState,
@@ -3535,7 +3920,6 @@ impl MarkdownHighlights {
 struct DivStackEntry {
     div: AnyDiv,
     line_break_mode: LineBreakMode,
-    hidden: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -3546,12 +3930,9 @@ enum LineBreakMode {
 
 impl DivStackEntry {
     fn new(div: impl Into<AnyDiv>) -> Self {
-        let mut div = div.into();
-        let hidden = div.style().display == Some(Display::None);
         Self {
-            div,
+            div: div.into(),
             line_break_mode: LineBreakMode::TextLayout,
-            hidden,
         }
     }
 }
@@ -3576,7 +3957,7 @@ impl MarkdownElementBuilder {
         base_text_style: TextStyle,
         syntax_theme: Arc<SyntaxTheme>,
         highlights: MarkdownHighlights,
-        code_block_highlights: Arc<CodeBlockHighlights>,
+        first_block_start: usize,
     ) -> Self {
         Self {
             div_stack: vec![{
@@ -3590,12 +3971,12 @@ impl MarkdownElementBuilder {
             rendered_image_links: Vec::new(),
             rendered_footnote_refs: Vec::new(),
             current_source_index: 0,
+            first_block_start,
             html_comment: false,
             rendered_footnote_separator: false,
             base_text_style,
             text_style_stack: Vec::new(),
             code_block_stack: Vec::new(),
-            code_block_highlights,
             link_depth: 0,
             list_stack: Vec::new(),
             table: TableState::default(),
@@ -3642,7 +4023,7 @@ impl MarkdownElementBuilder {
         let mut div = div.into();
         self.flush_text();
 
-        if range.start == 0 {
+        if range.start == self.first_block_start {
             // Remove the top margin on the first element.
             div.style().refine(&StyleRefinement {
                 margin: gpui::EdgesRefinement {
@@ -3680,7 +4061,35 @@ impl MarkdownElementBuilder {
     }
 
     fn push_image_child(&mut self, child: impl IntoElement) {
-        self.modify_current_div(|el| el.flex().flex_row().flex_wrap().items_start());
+        let text_align = self.text_style().text_align;
+        let table_cell_alignment = self
+            .table
+            .in_cell
+            .then(|| self.table.current_cell_alignment());
+        self.modify_current_div(|el| {
+            let el = el.flex().flex_row().flex_wrap();
+            // Table cells center their content vertically and apply column alignment via a
+            // column-direction container. Switching it to a row moves those axes, so the
+            // alignment has to be restated for the row.
+            match table_cell_alignment {
+                Some(alignment) => {
+                    let el = el.items_center().content_center();
+                    match alignment {
+                        Some(Alignment::Center) => el.justify_center(),
+                        Some(Alignment::Right) => el.justify_end(),
+                        _ => el.justify_start(),
+                    }
+                }
+                None => {
+                    let el = el.items_start();
+                    match text_align {
+                        TextAlign::Left => el.justify_start(),
+                        TextAlign::Center => el.justify_center(),
+                        TextAlign::Right => el.justify_end(),
+                    }
+                }
+            }
+        });
         self.div_stack.last_mut().unwrap().line_break_mode = LineBreakMode::FlexWrap;
         self.append_child(child.into_any_element());
     }
@@ -3755,6 +4164,18 @@ impl MarkdownElementBuilder {
         self.append_child(div);
     }
 
+    fn push_sourced_element(&mut self, source_range: Range<usize>, element: impl Into<AnyElement>) {
+        self.flush_text();
+        let anchor = self.render_source_anchor(source_range);
+        self.append_child(
+            div()
+                .relative()
+                .child(anchor)
+                .child(element.into())
+                .into_any_element(),
+        );
+    }
+
     fn push_list(&mut self, bullet_index: Option<u64>) {
         self.list_stack.push(ListStackEntry { bullet_index });
     }
@@ -3805,6 +4226,15 @@ impl MarkdownElementBuilder {
     }
 
     fn push_text(&mut self, text: &str, source_range: Range<usize>) {
+        self.push_highlighted_text(text, source_range, None);
+    }
+
+    fn push_highlighted_text(
+        &mut self,
+        text: &str,
+        source_range: Range<usize>,
+        highlights: Option<&ResolvedHighlights>,
+    ) {
         self.pending_line.source_mappings.push(SourceMapping {
             rendered_index: self.pending_line.text.len(),
             source_index: source_range.start,
@@ -3816,14 +4246,12 @@ impl MarkdownElementBuilder {
         let text_style = self.text_style();
 
         if let Some(language) = self.code_block_stack.last().and_then(Option::as_ref)
-            && let Some(resolved) = self.code_block_highlights.get(&source_range.start)
+            && let Some(resolved) = highlights
         {
             let runs = if resolved.is_current() {
                 resolved.runs.clone()
             } else {
-                language
-                    .highlight_text_resolved(&Rope::from(text), 0..text.len())
-                    .runs
+                language.highlight_text_resolved(text, 0..text.len()).runs
             };
             let mut offset = 0;
             for (run_range, highlight_id) in runs.iter() {
@@ -3922,6 +4350,33 @@ impl MarkdownElementBuilder {
         source_range_for_rendered(&self.pending_line.source_mappings, rendered)
     }
 
+    fn render_source_anchor(&mut self, source_range: Range<usize>) -> AnyElement {
+        let mut text_style = self.base_text_style.clone();
+        text_style.color = Hsla::transparent_black();
+        let text = "\u{200B}";
+        let styled_text = StyledText::new(text).with_runs(vec![text_style.to_run(text.len())]);
+        self.rendered_lines.push(Rc::new(RenderedLine {
+            layout: styled_text.layout().clone(),
+            visible_bounds: Cell::new(None),
+            source_mappings: vec![SourceMapping {
+                rendered_index: 0,
+                source_index: source_range.start,
+            }],
+            source_end: source_range.end,
+            language: None,
+            text_align: TextAlign::Left,
+            highlights: SmallVec::new(),
+            code_chips: SmallVec::new(),
+        }));
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .opacity(0.)
+            .child(styled_text)
+            .into_any_element()
+    }
+
     fn flush_text(&mut self) {
         let text_align = self.text_style().text_align;
         let line = mem::take(&mut self.pending_line);
@@ -3940,6 +4395,7 @@ impl MarkdownElementBuilder {
         let text = StyledText::new(line.text).with_runs(line.runs);
         let rendered_line = Rc::new(RenderedLine {
             layout: text.layout().clone(),
+            visible_bounds: Cell::new(None),
             source_mappings: line.source_mappings,
             source_end: self.current_source_index,
             language: self
@@ -3950,25 +4406,15 @@ impl MarkdownElementBuilder {
             text_align,
             highlights,
             code_chips: line.code_chips.into_iter().collect(),
-            table_bounds: self.table.bounds.clone(),
         });
-        // Text in a hidden block is never laid out, so it has no position to click or select.
-        let hidden = self.div_stack.iter().any(|entry| entry.hidden);
-        if hidden {
-            self.append_child(text.into_any());
-        } else if rendered_line.highlights.is_empty() && rendered_line.code_chips.is_empty() {
-            self.rendered_lines.push(rendered_line);
-            self.append_child(text.into_any());
-        } else {
-            self.rendered_lines.push(rendered_line.clone());
-            self.append_child(
-                HighlightedLine {
-                    text: text.into_any(),
-                    line: rendered_line,
-                }
-                .into_any_element(),
-            );
-        }
+        self.rendered_lines.push(rendered_line.clone());
+        self.append_child(
+            RenderedLineElement {
+                text,
+                line: rendered_line,
+            }
+            .into_any_element(),
+        );
     }
 
     fn build(mut self) -> RenderedMarkdown {
@@ -3986,15 +4432,14 @@ impl MarkdownElementBuilder {
     }
 }
 
-/// Wraps a rendered line's text and paints the line's highlight quads during the
-/// line's own paint, so the ancestor content masks clip them like they clip the
-/// glyphs themselves.
-struct HighlightedLine {
-    text: AnyElement,
+/// Wraps a rendered line so its code chips and highlights share the glyphs'
+/// ancestor content masks, and records the clipped bounds for platform text hit testing.
+struct RenderedLineElement {
+    text: StyledText,
     line: Rc<RenderedLine>,
 }
 
-impl Element for HighlightedLine {
+impl Element for RenderedLineElement {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
@@ -4009,23 +4454,27 @@ impl Element for HighlightedLine {
     fn request_layout(
         &mut self,
         _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
+        inspector_id: Option<&gpui::InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
-        (self.text.request_layout(window, cx), ())
+        self.text.request_layout(None, inspector_id, window, cx)
     }
 
     fn prepaint(
         &mut self,
         _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
+        inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        self.text.prepaint(window, cx);
+        self.line
+            .visible_bounds
+            .set(Some(bounds.intersect(&window.content_mask().bounds)));
+        self.text
+            .prepaint(None, inspector_id, bounds, request_layout, window, cx);
     }
 
     fn paint(
@@ -4038,22 +4487,17 @@ impl Element for HighlightedLine {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let layout = self.text.layout();
         self.line.paint_code_chips(window);
-        self.text.paint(window, cx);
+        layout.paint_background(window, cx).log_err();
         self.line.paint_highlights(window);
-    }
-}
-
-impl IntoElement for HighlightedLine {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
+        layout.paint_foreground(window, cx).log_err();
     }
 }
 
 struct RenderedLine {
     layout: TextLayout,
+    visible_bounds: Cell<Option<Bounds<Pixels>>>,
     source_mappings: Vec<SourceMapping>,
     source_end: usize,
     language: Option<Arc<Language>>,
@@ -4062,7 +4506,6 @@ struct RenderedLine {
     highlights: SmallVec<[(Range<usize>, Hsla); 1]>,
     /// Inline code chip ranges intersecting this line, in rendered indices
     code_chips: SmallVec<[(Range<usize>, Hsla); 1]>,
-    table_bounds: Option<Rc<Cell<Option<Bounds<Pixels>>>>>,
 }
 
 impl RenderedLine {
@@ -4112,6 +4555,8 @@ impl RenderedLine {
         }
     }
 
+    /// Painted between the text run backgrounds and the glyphs, so opaque highlight
+    /// colors neither hide the text nor get hidden by run backgrounds
     fn paint_highlights(&self, window: &mut Window) {
         if self.highlights.is_empty() {
             return;
@@ -4467,7 +4912,6 @@ struct RenderedFootnoteRef {
 }
 
 impl RenderedText {
-    #[cfg(test)]
     fn bounds_for_source_range(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
         let mut all_bounds = Vec::new();
         for line in self.lines.iter() {
@@ -4491,21 +4935,88 @@ impl RenderedText {
         all_bounds
     }
 
-    fn source_index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
-        if let Some(line) = self
-            .lines
-            .iter()
-            .find(|line| line.layout.bounds().contains(&position))
-            .or_else(|| self.nearest_table_cell(position))
-        {
-            return line.source_index_for_position(position);
+    fn utf16_index_for_source_index(&self, source_index: usize) -> usize {
+        self.text_for_range(0..source_index).encode_utf16().count()
+    }
+
+    fn utf16_range_for_source_range(&self, range: Range<usize>) -> Range<usize> {
+        self.utf16_index_for_source_index(range.start)..self.utf16_index_for_source_index(range.end)
+    }
+
+    fn source_index_for_utf16_index(&self, utf16_index: usize) -> usize {
+        let mut line_start_utf16 = 0;
+        let mut last_source_end = 0;
+
+        for (line_index, line) in self.lines.iter().enumerate() {
+            let line_text = line.layout.text();
+            let line_utf16_len = line_text.encode_utf16().count();
+            let line_end_utf16 = line_start_utf16 + line_utf16_len;
+            last_source_end = line.source_end;
+
+            if utf16_index <= line_end_utf16 {
+                let local_utf16_index = utf16_index.saturating_sub(line_start_utf16);
+                let rendered_text = Rope::from(line_text.as_str());
+                let rendered_index = rendered_text.offset_utf16_to_offset(
+                    rendered_text.clip_offset_utf16(OffsetUtf16(local_utf16_index), Bias::Left),
+                );
+                return line.source_index_for_rendered_index(rendered_index);
+            }
+
+            line_start_utf16 = line_end_utf16;
+            if line_index + 1 < self.lines.len() {
+                line_start_utf16 += 1;
+            }
         }
 
+        last_source_end
+    }
+
+    fn source_range_for_utf16_range(&self, range_utf16: Range<usize>) -> Range<usize> {
+        self.source_index_for_utf16_index(range_utf16.start)
+            ..self.source_index_for_utf16_index(range_utf16.end)
+    }
+
+    fn text_for_utf16_range(
+        &self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+    ) -> String {
+        let mut rendered_text = String::new();
+        for (line_index, line) in self.lines.iter().enumerate() {
+            if line_index > 0 {
+                rendered_text.push('\n');
+            }
+            rendered_text.push_str(&line.layout.text());
+        }
+
+        let rendered_text = Rope::from(rendered_text);
+        let start = rendered_text.clip_offset_utf16(OffsetUtf16(range_utf16.start), Bias::Left);
+        let end = rendered_text.clip_offset_utf16(OffsetUtf16(range_utf16.end), Bias::Right);
+
+        if (start.0..end.0) != range_utf16 {
+            adjusted_range.replace(start.0..end.0);
+        }
+
+        rendered_text
+            .chunks_in_range(
+                rendered_text.offset_utf16_to_offset(start)
+                    ..rendered_text.offset_utf16_to_offset(end),
+            )
+            .collect()
+    }
+
+    fn source_index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
         let mut lines = self.lines.iter().peekable();
         let mut fallback_line: Option<&Rc<RenderedLine>> = None;
+        let mut gap_source_index: Option<usize> = None;
 
         while let Some(line) = lines.next() {
             let line_bounds = line.layout.bounds();
+
+            // Exact match: position is within bounds (handles overlapping bounds like table columns)
+            if line_bounds.contains(&position) {
+                return line.source_index_for_position(position);
+            }
 
             // Track fallback for Y-coordinate based matching
             if position.y <= line_bounds.bottom() && fallback_line.is_none() {
@@ -4516,10 +5027,16 @@ impl RenderedText {
             if position.y > line_bounds.bottom() {
                 if let Some(next_line) = lines.peek()
                     && position.y < next_line.layout.bounds().top()
+                    && gap_source_index.is_none()
                 {
-                    return Err(line.source_end);
+                    // A later table cell may contain the position, so defer the gap fallback.
+                    gap_source_index = Some(line.source_end);
                 }
             }
+        }
+
+        if let Some(source_index) = gap_source_index {
+            return Err(source_index);
         }
 
         // Fall back to Y-coordinate matched line
@@ -4530,30 +5047,14 @@ impl RenderedText {
         Err(self.lines.last().map_or(0, |line| line.source_end))
     }
 
-    fn nearest_table_cell(&self, position: Point<Pixels>) -> Option<&Rc<RenderedLine>> {
-        let distance = |start: Pixels, end: Pixels, value: Pixels| {
-            (start - value).max(value - end).max(Pixels::ZERO)
-        };
-        self.lines
-            .iter()
-            .filter(|line| {
-                line.table_bounds
-                    .as_ref()
-                    .and_then(|bounds| bounds.get())
-                    .is_some_and(|bounds| bounds.contains(&position))
-            })
-            .map(|line| {
-                let bounds = line.layout.bounds();
-                let key = (
-                    distance(bounds.left(), bounds.right(), position.x),
-                    distance(bounds.top(), bounds.bottom(), position.y),
-                );
-                (key, line)
-            })
-            .min_by(|(left, _), (right, _)| {
-                left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|(_, line)| line)
+    fn source_index_for_visible_position(&self, position: Point<Pixels>) -> Option<usize> {
+        self.lines.iter().find_map(|line| {
+            if line.visible_bounds.get()?.contains(&position) {
+                line.source_index_for_position(position).ok()
+            } else {
+                None
+            }
+        })
     }
 
     fn position_for_source_index(&self, source_index: usize) -> Option<(Point<Pixels>, Pixels)> {
@@ -4686,165 +5187,193 @@ impl RenderedText {
     }
 }
 
+struct MarkdownInputHandler {
+    markdown: Entity<Markdown>,
+    rendered_text: RenderedText,
+}
+
+impl MarkdownInputHandler {
+    fn new(markdown: Entity<Markdown>, rendered_text: RenderedText) -> Self {
+        Self {
+            markdown,
+            rendered_text,
+        }
+    }
+}
+
+impl InputHandler for MarkdownInputHandler {
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Option<UTF16Selection> {
+        self.markdown.update(cx, |markdown, _cx| {
+            let range = markdown.selection.start..markdown.selection.end;
+            Some(UTF16Selection {
+                range: self.rendered_text.utf16_range_for_source_range(range),
+                reversed: markdown.selection.reversed,
+            })
+        })
+    }
+
+    fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
+        None
+    }
+
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<String> {
+        if range_utf16.start > range_utf16.end {
+            return None;
+        }
+
+        Some(
+            self.rendered_text
+                .text_for_utf16_range(range_utf16, adjusted_range),
+        )
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        _: &str,
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        _: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<Bounds<Pixels>> {
+        let source_range = self.rendered_text.source_range_for_utf16_range(range_utf16);
+        self.rendered_text
+            .bounds_for_source_range(source_range.clone())
+            .into_iter()
+            .next()
+            .or_else(|| {
+                self.rendered_text
+                    .position_for_source_index(source_range.start)
+                    .map(|(position, line_height)| Bounds {
+                        origin: position,
+                        size: size(px(0.), line_height),
+                    })
+            })
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Option<usize> {
+        let source_index = self
+            .rendered_text
+            .source_index_for_visible_position(point)?;
+        Some(
+            self.rendered_text
+                .utf16_index_for_source_index(source_index),
+        )
+    }
+
+    fn accepts_text_input(&mut self, _: &mut Window, _: &mut App) -> bool {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui::{
-        Modifiers, RenderImage, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase,
+        Background, DevicePixels, Font, FontId, FontMetrics, FontRun, GlyphId, LineLayout,
+        Modifiers, NoopTextSystem, PlatformTextSystem, RenderGlyphParams, RenderImage, ScrollDelta,
+        ScrollEvent, Size, TestAppContext, TestDispatcher, TextRenderingMode, TouchPhase,
         UpdateGlobal, VisualTestContext, size,
     };
     use language::{Language, LanguageConfig, LanguageMatcher};
+    use std::borrow::Cow;
     use std::cell::RefCell;
     use std::sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     };
 
-    struct TestWindow;
+    #[gpui::test]
+    fn test_deferred_parsing_preserves_updates_and_autoscroll(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        let cx = cx.add_empty_window();
 
-    impl Render for TestWindow {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-        }
-    }
+        for (initial_source, parse_on_layout) in [("", false), ("obsolete", true)] {
+            let markdown = cx.new(|cx| Markdown::new_deferred(initial_source, None, cx));
+            markdown.update(cx, |markdown, cx| {
+                markdown.append("discarded", cx);
+                markdown.reset(SharedString::default(), cx);
+                markdown.append("héllo **world**", cx);
+                markdown.request_autoscroll_to_source_index(9, cx);
+                markdown.reset(markdown.source().clone(), cx);
+            });
+            cx.run_until_parked();
+            markdown.read_with(cx, |markdown, _| {
+                assert!(markdown.options.defer_parsing);
+                assert!(!markdown.has_pending_render());
+                assert!(markdown.parsed_markdown.events.is_empty());
+                assert_eq!(markdown.pending_autoscroll, Some(9));
+                assert_eq!(markdown.autoscroll_request, None);
+            });
 
-    struct MarkdownTestView {
-        markdown: Entity<Markdown>,
-        style: MarkdownStyle,
-        code_span_link: Option<CodeSpanLinkCallback>,
-        rendered_text: Rc<RefCell<Option<RenderedText>>>,
-    }
-
-    impl Render for MarkdownTestView {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let mut markdown_element =
-                MarkdownElement::new(self.markdown.clone(), self.style.clone());
-            if let Some(code_span_link) = self.code_span_link.clone() {
-                markdown_element =
-                    markdown_element.on_code_span_link(move |text, cx| code_span_link(text, cx));
+            if parse_on_layout {
+                cx.draw(Point::default(), size(px(600.0), px(600.0)), |_, _| {
+                    MarkdownElement::new(markdown.clone(), MarkdownStyle::default())
+                });
+            } else {
+                markdown.update(cx, |markdown, cx| markdown.ensure_parsed(cx));
             }
-            CapturingMarkdownElement {
-                markdown_element: markdown_element.code_block_renderer(
-                    CodeBlockRenderer::Default {
-                        copy_button_visibility: CopyButtonVisibility::Hidden,
-                        wrap_button_visibility: WrapButtonVisibility::Hidden,
-                        border: false,
-                    },
-                ),
-                rendered_text: self.rendered_text.clone(),
-            }
+            markdown.update(cx, |markdown, cx| {
+                assert!(!markdown.options.defer_parsing);
+                markdown.ensure_parsed(cx);
+                assert!(markdown.has_pending_render());
+                assert!(!markdown.should_reparse);
+            });
+            cx.run_until_parked();
+            markdown.update(cx, |markdown, cx| {
+                assert!(!markdown.options.defer_parsing);
+                assert!(!markdown.has_pending_render());
+                assert_eq!(markdown.parsed_markdown.source.as_ref(), "héllo **world**");
+                assert_eq!(
+                    markdown
+                        .parsed_markdown
+                        .events
+                        .iter()
+                        .filter(|(_, event)| *event == MarkdownEvent::Text)
+                        .map(|(range, _)| range.clone())
+                        .collect::<Vec<_>>(),
+                    vec![0..7, 9..14]
+                );
+                assert_eq!(markdown.pending_autoscroll, None);
+                assert_eq!(markdown.autoscroll_request, Some(9));
+                markdown.ensure_parsed(cx);
+                assert!(!markdown.has_pending_render());
+            });
         }
-    }
-
-    struct CapturingMarkdownElement {
-        markdown_element: MarkdownElement,
-        rendered_text: Rc<RefCell<Option<RenderedText>>>,
-    }
-
-    impl IntoElement for CapturingMarkdownElement {
-        type Element = Self;
-
-        fn into_element(self) -> Self::Element {
-            self
-        }
-    }
-
-    impl Element for CapturingMarkdownElement {
-        type RequestLayoutState = RenderedMarkdown;
-        type PrepaintState = Hitbox;
-
-        fn id(&self) -> Option<ElementId> {
-            self.markdown_element.id()
-        }
-
-        fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-            self.markdown_element.source_location()
-        }
-
-        fn request_layout(
-            &mut self,
-            id: Option<&GlobalElementId>,
-            inspector_id: Option<&gpui::InspectorElementId>,
-            window: &mut Window,
-            cx: &mut App,
-        ) -> (gpui::LayoutId, Self::RequestLayoutState) {
-            self.markdown_element
-                .request_layout(id, inspector_id, window, cx)
-        }
-
-        fn prepaint(
-            &mut self,
-            id: Option<&GlobalElementId>,
-            inspector_id: Option<&gpui::InspectorElementId>,
-            bounds: Bounds<Pixels>,
-            rendered_markdown: &mut Self::RequestLayoutState,
-            window: &mut Window,
-            cx: &mut App,
-        ) -> Self::PrepaintState {
-            self.markdown_element
-                .prepaint(id, inspector_id, bounds, rendered_markdown, window, cx)
-        }
-
-        fn paint(
-            &mut self,
-            id: Option<&GlobalElementId>,
-            inspector_id: Option<&gpui::InspectorElementId>,
-            bounds: Bounds<Pixels>,
-            rendered_markdown: &mut Self::RequestLayoutState,
-            hitbox: &mut Self::PrepaintState,
-            window: &mut Window,
-            cx: &mut App,
-        ) {
-            self.markdown_element.paint(
-                id,
-                inspector_id,
-                bounds,
-                rendered_markdown,
-                hitbox,
-                window,
-                cx,
-            );
-            *self.rendered_text.borrow_mut() = Some(rendered_markdown.text.clone());
-        }
-    }
-
-    fn ensure_theme_initialized(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            if !cx.has_global::<settings::SettingsStore>() {
-                settings::init(cx);
-            }
-            if !cx.has_global::<theme::GlobalTheme>() {
-                theme_settings::init(theme::LoadThemes::JustBase, cx);
-            }
-        });
-    }
-
-    fn render_markdown_entity_in_view(
-        markdown: Entity<Markdown>,
-        style: MarkdownStyle,
-        code_span_link: Option<CodeSpanLinkCallback>,
-        width: Option<Pixels>,
-        cx: &mut TestAppContext,
-    ) -> RenderedText {
-        let rendered_text = Rc::new(RefCell::new(None));
-        let (_, cx) = cx.add_window_view({
-            let rendered_text = rendered_text.clone();
-            move |_, _| MarkdownTestView {
-                markdown,
-                style,
-                code_span_link,
-                rendered_text,
-            }
-        });
-        if let Some(width) = width {
-            cx.simulate_resize(size(width, px(600.)));
-        }
-        cx.run_until_parked();
-
-        rendered_text
-            .borrow()
-            .clone()
-            .expect("markdown should be rendered in the test view")
     }
 
     #[gpui::test]
@@ -4894,140 +5423,36 @@ mod tests {
     }
 
     #[gpui::test]
-    fn test_custom_code_block_renderer_frames_the_code(cx: &mut TestAppContext) {
-        struct TestWindow;
-
-        impl Render for TestWindow {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                div()
-            }
-        }
-
-        struct CustomMarkdown {
-            markdown: Entity<Markdown>,
-            seen: Arc<std::sync::Mutex<Vec<(String, String)>>>,
-        }
-
-        impl Render for CustomMarkdown {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let seen = self.seen.clone();
-                MarkdownElement::new(self.markdown.clone(), MarkdownStyle::default())
-                    .code_block_renderer(CodeBlockRenderer::Custom {
-                        render: Arc::new(move |kind, parsed, _, metadata, _, _| {
-                            let language = match kind {
-                                CodeBlockKind::FencedLang(language) => language.to_string(),
-                                _ => String::new(),
-                            };
-                            let code = parsed.source()[metadata.content_range].to_string();
-                            seen.lock().expect("lock").push((language, code));
-                            div().child("header")
-                        }),
-                        transform: None,
-                        hide_body: None,
-                    })
-            }
-        }
-
-        ensure_theme_initialized(cx);
-        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
-        let markdown =
-            cx.new(|cx| Markdown::new("```rust\nfn main() {}\n```".into(), None, None, cx));
-        cx.run_until_parked();
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        cx.draw(Default::default(), size(px(600.0), px(600.0)), |_, cx| {
-            cx.new(|_| CustomMarkdown {
-                markdown: markdown.clone(),
-                seen: seen.clone(),
-            })
-            .into_any_element()
-        });
-        assert_eq!(
-            seen.lock().expect("lock").first(),
-            Some(&("rust".to_string(), "fn main() {}\n".to_string()))
-        );
-    }
-
-    #[gpui::test]
-    fn test_code_block_preview_draws_over_its_code_block(cx: &mut TestAppContext) {
-        struct TestWindow;
-
-        impl Render for TestWindow {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                div()
-            }
-        }
-
-        struct PreviewMarkdown {
-            markdown: Entity<Markdown>,
-            seen: Arc<std::sync::Mutex<Vec<String>>>,
-            hide_code: bool,
-            scrolls_sideways: bool,
-        }
-
-        impl Render for PreviewMarkdown {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let seen = self.seen.clone();
-                let hide_code = self.hide_code;
-                let style = MarkdownStyle {
-                    code_block_overflow_x_scroll: self.scrolls_sideways,
-                    ..Default::default()
-                };
-                div()
-                    .debug_selector(|| "previewed-markdown".into())
-                    .child(
-                        MarkdownElement::new(self.markdown.clone(), style).code_block_preview(
-                            move |kind, code, _, _| {
-                                seen.lock().expect("lock").push(code.to_string());
-                                matches!(kind, CodeBlockKind::FencedLang(language) if language.as_ref() == "mermaid")
-                                    .then(|| CodeBlockPreview {
-                                        element: div()
-                                            .size(px(10.))
-                                            .debug_selector(|| "code-block-preview".into())
-                                            .into_any_element(),
-                                        hide_code,
-                                    })
-                            },
-                        ),
-                    )
-            }
-        }
-
-        ensure_theme_initialized(cx);
-        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
-        let markdown = cx.new(|cx| {
-            Markdown::new(
-                "```mermaid\nflowchart TD\n```\n\n    indented\n".into(),
-                None,
-                None,
-                cx,
-            )
-        });
-        cx.run_until_parked();
-        for scrolls_sideways in [false, true] {
-            let mut heights = Vec::new();
-            for hide_code in [true, false] {
-                let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-                cx.draw(Default::default(), size(px(600.0), px(600.0)), |_, cx| {
-                    cx.new(|_| PreviewMarkdown {
-                        markdown: markdown.clone(),
-                        seen: seen.clone(),
-                        hide_code,
-                        scrolls_sideways,
-                    })
-                    .into_any_element()
-                });
-                assert_eq!(*seen.lock().expect("lock"), ["flowchart TD\n"]);
-                assert!(cx.debug_bounds("code-block-preview").is_some());
-                let drawn = cx
-                    .debug_bounds("previewed-markdown")
-                    .expect("markdown is drawn");
-                cx.simulate_click(drawn.center(), gpui::Modifiers::default());
-                heights.push(drawn.size.height);
-            }
-            assert!(
-                heights[0] < heights[1],
-                "hidden code takes no room (sideways scrolling: {scrolls_sideways}): {heights:?}"
-            );
+    fn test_copy_code_block_uses_parsed_text(cx: &mut TestAppContext) {
+        for (source, expected) in [
+            (
+                "> ```bash\n> echo \"Zed is awesome!\"\n> ```",
+                "echo \"Zed is awesome!\"\n",
+            ),
+            (
+                "> Level 1\n> > Level 2\n> > ```bash\n> > echo \"Zed is awesome!\"\n> > ```",
+                "echo \"Zed is awesome!\"\n",
+            ),
+            (
+                "> [!NOTE]\n> This is a note containing code:\n> ```bash\n> echo \"Zed is awesome!\"\n> ```",
+                "echo \"Zed is awesome!\"\n",
+            ),
+            (
+                "> * Indentation plus quote:\n>   ```bash\n>   echo \"Zed is awesome!\"\n>   ```",
+                "echo \"Zed is awesome!\"\n",
+            ),
+            (
+                "* Here is a list item:\n  ```bash\n  echo \"Zed is awesome!\"\n  ```",
+                "echo \"Zed is awesome!\"\n",
+            ),
+            ("> ~~~text\n> > comparison\n> ~~~", "> comparison\n"),
+            (
+                "> ```bash\n> echo \"Zed is awesome!\"\n",
+                "echo \"Zed is awesome!\"\n",
+            ),
+            ("> ```text\n>\n> value\n>\n> ```", "\nvalue\n\n"),
+        ] {
+            assert_code_block_copy(source, expected, cx);
         }
     }
 
@@ -5082,37 +5507,147 @@ mod tests {
         );
     }
 
-    fn render_markdown(markdown: &str, cx: &mut TestAppContext) -> RenderedText {
-        render_markdown_with_language_registry(markdown, None, cx)
-    }
-
     #[gpui::test]
-    fn test_deferred_markdown_parses_when_first_drawn(cx: &mut TestAppContext) {
-        struct TestWindow;
+    fn test_lookup_rejects_clipped_text(cx: &mut TestAppContext) {
+        struct ClippedMarkdownView(Entity<MarkdownTestView>);
 
-        impl Render for TestWindow {
+        impl Render for ClippedMarkdownView {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 div()
+                    .id("clipped-markdown")
+                    .w(px(300.))
+                    .h(px(80.))
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .child(self.0.clone())
             }
         }
 
         ensure_theme_initialized(cx);
-        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
-        let markdown = cx.new(|cx| Markdown::new_deferred("**bold**".into(), None, None, cx));
-        cx.run_until_parked();
-        markdown.read_with(cx, |markdown, _| {
-            assert!(markdown.is_parsing());
-            assert!(markdown.parsed_markdown().source().is_empty());
-        });
+        let source = indoc::indoc! {r#"
+            ```txt
+            one_extremely_long_code_line_that_overflows_the_viewport_and_keeps_going_and_going
+            ```
 
-        cx.draw(Default::default(), size(px(600.0), px(600.0)), |_, _| {
-            MarkdownElement::new(markdown.clone(), MarkdownStyle::default()).into_any_element()
+            first paragraph
+
+            second paragraph
+
+            last paragraph
+        "#};
+        let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
+        cx.run_until_parked();
+        let rendered_text = Rc::new(RefCell::new(None));
+        let (_, cx) = cx.add_window_view({
+            let rendered_text = rendered_text.clone();
+            let markdown = markdown.clone();
+            move |_, cx| {
+                ClippedMarkdownView(cx.new(|_| MarkdownTestView {
+                    markdown,
+                    style: MarkdownStyle {
+                        code_block_overflow_x_scroll: true,
+                        ..MarkdownStyle::default()
+                    },
+                    code_span_link: None,
+                    rendered_text,
+                }))
+            }
+        });
+        cx.simulate_resize(size(px(1000.), px(200.)));
+        cx.run_until_parked();
+        let rendered = rendered_text.borrow().clone().expect("rendered");
+        let first_line = &rendered.lines[0];
+        let clipped_character_index = 60;
+        let horizontal_clipped_position = first_line
+            .layout
+            .position_for_index(clipped_character_index)
+            .expect("clipped character position")
+            + point(px(0.1), first_line.layout.line_height() / 2.);
+        assert!(
+            horizontal_clipped_position.x > px(300.),
+            "test point must lie outside viewport: {horizontal_clipped_position:?}"
+        );
+        assert!(
+            horizontal_clipped_position.x < px(1000.),
+            "test point must remain inside the window"
+        );
+        let visible_character_index = 2;
+        let visible_position = first_line
+            .layout
+            .position_for_index(visible_character_index)
+            .expect("visible character position")
+            + point(px(0.1), first_line.layout.line_height() / 2.);
+        let last_line = rendered.lines.last().expect("last paragraph");
+        let vertical_clipped_position = last_line
+            .layout
+            .position_for_index(visible_character_index)
+            .expect("paragraph position")
+            + point(px(0.1), last_line.layout.line_height() / 2.);
+        assert!(vertical_clipped_position.y > px(80.));
+        assert!(vertical_clipped_position.y < px(200.));
+
+        let mut handler = MarkdownInputHandler::new(markdown.clone(), rendered);
+        assert_eq!(
+            cx.update(|window, cx| handler.character_index_for_point(
+                horizontal_clipped_position,
+                window,
+                cx
+            )),
+            None,
+            "point outside visible viewport must not expose clipped text: {horizontal_clipped_position:?}"
+        );
+        assert_eq!(
+            cx.update(|window, cx| handler.character_index_for_point(
+                vertical_clipped_position,
+                window,
+                cx
+            )),
+            None,
+        );
+        assert_eq!(
+            cx.update(|window, cx| handler.character_index_for_point(visible_position, window, cx)),
+            Some(visible_character_index),
+        );
+
+        cx.simulate_event(ScrollEvent {
+            position: visible_position,
+            delta: ScrollDelta::Pixels(point(px(-400.), px(0.))),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
         });
         cx.run_until_parked();
-        markdown.read_with(cx, |markdown, _| {
-            assert!(!markdown.is_parsing());
-            assert_eq!(markdown.parsed_markdown().source().as_ref(), "**bold**");
-        });
+        let rendered = rendered_text
+            .borrow()
+            .clone()
+            .expect("rendered after scrolling");
+        let first_line = &rendered.lines[0];
+        let revealed_position = first_line
+            .layout
+            .position_for_index(clipped_character_index)
+            .expect("revealed character position")
+            + point(px(0.1), first_line.layout.line_height() / 2.);
+        assert!(revealed_position.x > px(0.) && revealed_position.x < px(300.));
+        let mut handler = MarkdownInputHandler::new(markdown, rendered);
+        assert_eq!(
+            cx.update(|window, cx| handler.character_index_for_point(
+                revealed_position,
+                window,
+                cx
+            )),
+            Some(clipped_character_index),
+        );
+    }
+
+    #[gpui::test]
+    fn test_text_for_utf16_range_uses_rendered_text(cx: &mut TestAppContext) {
+        let rendered = render_markdown("**世界** 😄", cx);
+        let mut adjusted_range = None;
+        assert_eq!(
+            rendered.text_for_utf16_range(3..4, &mut adjusted_range),
+            "😄"
+        );
+        assert_eq!(adjusted_range, Some(3..5));
     }
 
     #[gpui::test]
@@ -5241,7 +5776,9 @@ mod tests {
         let code_text = "fn main() {}\n";
         let code_start = source.find(code_text).unwrap();
         let cached = cached_code_block_highlights(&markdown, code_start, cx);
-        let expected = language.highlight_text(&Rope::from(code_text), 0..code_text.len());
+        let expected = language
+            .highlight_text(&Rope::from(code_text), 0..code_text.len())
+            .collect::<Vec<_>>();
         assert_eq!(
             cached.runs.to_vec(),
             expected,
@@ -5256,6 +5793,84 @@ mod tests {
             !stale.is_current(),
             "a theme change must make parse-time highlights stale so rendering re-resolves them"
         );
+    }
+
+    #[gpui::test]
+    fn test_code_block_highlights_with_partial_tabs(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+
+        for (source, expected) in [
+            (" ```rust\n\tfn main() {}\n ```\n", "   fn main() {}"),
+            ("  ```rust\n\tfn café() {}\n  ```\n", "  fn café() {}"),
+            ("   ```rust\r\n\tfn 界() {}\r\n   ```\r\n", " fn 界() {}"),
+            ("- ```rust\n\tfn main() {}\n  ```\n", "  fn main() {}"),
+            (" ```rust\n\tfn main() {}", "   fn main() {}"),
+        ] {
+            let (language, markdown) = markdown_with_rust_language(source, cx);
+            for stale in [false, true] {
+                if stale {
+                    language.set_theme(&rust_test_theme());
+                }
+                let rendered = render_markdown_entity_in_view(
+                    markdown.clone(),
+                    MarkdownStyle {
+                        syntax: Arc::new(rust_test_theme()),
+                        ..MarkdownStyle::default()
+                    },
+                    None,
+                    None,
+                    cx,
+                );
+                assert_eq!(
+                    rendered
+                        .lines
+                        .iter()
+                        .map(|line| line.layout.text())
+                        .collect::<Vec<_>>(),
+                    vec![expected.to_owned()],
+                    "source: {source:?}, stale: {stale}"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn test_code_block_language_uses_first_word_of_info_string(cx: &mut TestAppContext) {
+        let source = "```rust import.meta.vitest\nfn main() {}\n```";
+        let (_, markdown) = markdown_with_rust_language(source, cx);
+
+        let code_start = source.find("fn main").unwrap();
+        let cached = cached_code_block_highlights(&markdown, code_start, cx);
+        assert!(!cached.runs.is_empty());
+    }
+
+    #[gpui::test]
+    fn test_code_block_language_prefers_full_info_string(cx: &mut TestAppContext) {
+        let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        for name in ["Go", "Go Mod"] {
+            language_registry.add(Arc::new(Language::new(
+                LanguageConfig {
+                    name: name.into(),
+                    ..LanguageConfig::default()
+                },
+                None,
+            )));
+        }
+
+        let source = "```Go Mod\nmodule example\n```\n\n```Go extra\npackage main\n```";
+        let markdown = cx.new(|cx| Markdown::new(source.into(), Some(language_registry), None, cx));
+        cx.run_until_parked();
+
+        markdown.read_with(cx, |markdown, _| {
+            let languages_by_name = &markdown.parsed_markdown().languages_by_name;
+            let resolved_name = |info: &str| {
+                languages_by_name
+                    .get(&SharedString::from(info.to_string()))
+                    .map(|language| language.name())
+            };
+            assert_eq!(resolved_name("Go Mod"), Some("Go Mod".into()));
+            assert_eq!(resolved_name("Go extra"), Some("Go".into()));
+        });
     }
 
     #[gpui::test]
@@ -5295,6 +5910,53 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_mermaid_blocks_are_not_highlighted(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        let mermaid_language = Arc::new(
+            Language::new(
+                LanguageConfig {
+                    name: "mermaid".into(),
+                    ..LanguageConfig::default()
+                },
+                Some(language::rust_lang().grammar().unwrap().ts_language.clone()),
+            )
+            .with_highlights_query("(identifier) @variable")
+            .unwrap(),
+        );
+        let language_registry = Arc::new(LanguageRegistry::test(cx.executor()));
+        language_registry.add(mermaid_language);
+
+        let source = "```mermaid\ngraph TD;\n```";
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(
+                source.into(),
+                Some(language_registry),
+                None,
+                MarkdownOptions {
+                    render_mermaid_diagrams: true,
+                    ..MarkdownOptions::default()
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        markdown.read_with(cx, |markdown, _| {
+            let parsed = markdown.parsed_markdown();
+            assert_eq!(
+                parsed.mermaid_diagrams.len(),
+                1,
+                "the block must be recognized as a mermaid diagram"
+            );
+            assert_eq!(
+                parsed.code_block_highlights.len(),
+                0,
+                "mermaid blocks must not be highlighted"
+            );
+        });
+    }
+
+    #[gpui::test]
     fn test_fallback_language_highlights_untagged_code_blocks(cx: &mut TestAppContext) {
         let language = language::rust_lang();
         language.set_theme(&rust_test_theme());
@@ -5323,14 +5985,11 @@ mod tests {
                 .as_ref()
                 .expect("the fallback language must be resolved for untagged code blocks");
             assert_eq!(fallback.name(), language.name());
-
-            let code_start = source.find("fn main").unwrap();
-            let cached = parsed
-                .code_block_highlights
-                .get(&code_start)
-                .expect("untagged code blocks must be highlighted with the fallback language");
-            assert!(!cached.runs.is_empty());
         });
+
+        let code_start = source.find("fn main").unwrap();
+        let cached = cached_code_block_highlights(&markdown, code_start, cx);
+        assert!(!cached.runs.is_empty());
     }
 
     #[gpui::test]
@@ -5395,90 +6054,6 @@ mod tests {
         assert_eq!(rendered.text_for_range(0..26), "tags:\n  - zed\nBody");
     }
 
-    fn render_markdown_with_code_span_link(
-        markdown: &str,
-        callback: impl Fn(&str, &App) -> Option<SharedString> + 'static,
-        cx: &mut TestAppContext,
-    ) -> RenderedText {
-        render_markdown_with_code_span_link_style(markdown, MarkdownStyle::default(), callback, cx)
-    }
-
-    fn render_markdown_with_code_span_link_style(
-        markdown: &str,
-        style: MarkdownStyle,
-        callback: impl Fn(&str, &App) -> Option<SharedString> + 'static,
-        cx: &mut TestAppContext,
-    ) -> RenderedText {
-        ensure_theme_initialized(cx);
-
-        let markdown = cx.new(|cx| Markdown::new(markdown.to_string().into(), None, None, cx));
-        cx.run_until_parked();
-        render_markdown_entity_in_view(markdown, style, Some(Arc::new(callback)), None, cx)
-    }
-
-    fn render_markdown_with_language_registry(
-        markdown: &str,
-        language_registry: Option<Arc<LanguageRegistry>>,
-        cx: &mut TestAppContext,
-    ) -> RenderedText {
-        render_markdown_with_options(markdown, language_registry, MarkdownOptions::default(), cx)
-    }
-
-    fn render_markdown_at_width(
-        markdown: &str,
-        width: Pixels,
-        cx: &mut TestAppContext,
-    ) -> RenderedText {
-        ensure_theme_initialized(cx);
-
-        let markdown = cx.new(|cx| Markdown::new(markdown.to_string().into(), None, None, cx));
-        cx.run_until_parked();
-        render_markdown_entity_in_view(markdown, MarkdownStyle::default(), None, Some(width), cx)
-    }
-
-    fn render_markdown_with_options(
-        markdown: &str,
-        language_registry: Option<Arc<LanguageRegistry>>,
-        options: MarkdownOptions,
-        cx: &mut TestAppContext,
-    ) -> RenderedText {
-        ensure_theme_initialized(cx);
-
-        let markdown = cx.new(|cx| {
-            Markdown::new_with_options(
-                markdown.to_string().into(),
-                language_registry,
-                None,
-                options,
-                cx,
-            )
-        });
-        cx.run_until_parked();
-        render_markdown_entity_in_view(markdown, MarkdownStyle::default(), None, None, cx)
-    }
-
-    fn rendered_code_chips(
-        markdown: &str,
-        style: MarkdownStyle,
-        cx: &mut TestAppContext,
-    ) -> Vec<(String, Hsla)> {
-        ensure_theme_initialized(cx);
-        let markdown = cx.new(|cx| Markdown::new(markdown.to_string().into(), None, None, cx));
-        cx.run_until_parked();
-        let rendered = render_markdown_entity_in_view(markdown, style, None, None, cx);
-        rendered
-            .lines
-            .iter()
-            .flat_map(|line| {
-                let text = line.layout.text();
-                line.code_chips
-                    .iter()
-                    .map(|(range, color)| (text[range.clone()].to_string(), *color))
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    }
-
     #[gpui::test]
     fn test_inline_code_chips_cover_exactly_the_code_span_glyphs(cx: &mut TestAppContext) {
         let chip_background = gpui::red();
@@ -5499,46 +6074,6 @@ mod tests {
                 ("four".to_string(), chip_background)
             ]
         );
-    }
-
-    fn render_markdown_with_image_resolver(
-        markdown: &str,
-        options: MarkdownOptions,
-        resolver: impl Fn(&str, &App) -> Option<ImageSource> + 'static,
-        cx: &mut TestAppContext,
-    ) -> RenderedText {
-        ensure_theme_initialized(cx);
-
-        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
-        let markdown = cx.new(|cx| {
-            Markdown::new_with_options(markdown.to_string().into(), None, None, options, cx)
-        });
-        cx.run_until_parked();
-        let (rendered, _) = cx.draw(
-            Default::default(),
-            size(px(600.0), px(600.0)),
-            |_window, _cx| {
-                MarkdownElement::new(markdown, MarkdownStyle::default())
-                    .image_resolver(resolver)
-                    .code_block_renderer(CodeBlockRenderer::Default {
-                        copy_button_visibility: CopyButtonVisibility::Hidden,
-                        wrap_button_visibility: WrapButtonVisibility::Hidden,
-                        border: false,
-                    })
-            },
-        );
-        rendered.text
-    }
-
-    fn test_image(cx: &mut TestAppContext) -> Arc<RenderImage> {
-        cx.update(|cx| {
-            cx.svg_renderer()
-                .render_single_frame(
-                    br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>"#,
-                    1.0,
-                )
-                .expect("test svg should render")
-        })
     }
 
     #[gpui::test]
@@ -5846,12 +6381,209 @@ mod tests {
         assert_eq!(second_word, "b");
     }
 
-    const REVIEW_TABLE: &str = concat!(
-        "| ID | Sev | File | Line | Summary |\n",
-        "|---|---|---|---|---|\n",
-        "| R1 | High | src/main.rs | 42 | Unwrap on user input can panic |\n",
-        "| R2 | Low | src/lib.rs | 7 | Prefer iterators over index loops |\n",
-    );
+    #[gpui::test]
+    fn test_wrapped_table_links_hit_testing(cx: &mut TestAppContext) {
+        for width in [240., 360., 1200.] {
+            let rendered = render_markdown_at_width(WRAPPED_LINK_TABLE, px(width), cx);
+            assert_eq!(rendered.links.len(), 2);
+
+            let first_link = rendered.links.first().expect("table should contain links");
+            let link_bounds = rendered.bounds_for_source_range(first_link.source_range.clone());
+            if width < 1200. {
+                assert!(link_bounds.len() > 1, "link should wrap at {width}px");
+                let number_bounds = rendered
+                    .lines
+                    .iter()
+                    .find(|line| line.layout.text().as_str() == "1")
+                    .expect("first row should contain a number")
+                    .layout
+                    .bounds();
+                assert!(
+                    link_bounds.first().expect("link should have bounds").top()
+                        < number_bounds.top(),
+                    "wrapped link should start above the centered number"
+                );
+            } else {
+                assert_eq!(link_bounds.len(), 1);
+            }
+            assert_link_hit_testing(&rendered);
+        }
+    }
+
+    #[gpui::test]
+    fn test_wrapped_table_link_column_positions_and_alignment(cx: &mut TestAppContext) {
+        for alignment in ["---", ":---", ":---:", "---:"] {
+            for column_count in 1..=3 {
+                for link_column in 0..column_count {
+                    let source =
+                        wrapped_link_table_with_columns(column_count, link_column, alignment);
+                    let rendered = render_markdown_at_width(&source, px(240.), cx);
+                    assert_eq!(rendered.links.len(), 2);
+                    for link in rendered.links.iter() {
+                        assert!(
+                            rendered
+                                .bounds_for_source_range(link.source_range.clone())
+                                .len()
+                                > 1,
+                            "link should wrap: alignment={alignment}, source={source}"
+                        );
+                    }
+                    assert_link_hit_testing(&rendered);
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn test_wrapped_table_link_unicode_and_surrounding_text(cx: &mut TestAppContext) {
+        for alignment in ["---", ":---", ":---:", "---:"] {
+            for (cell, surrounding_words) in [
+                (
+                    "[https://zed.dev/docs/über/条件/🙂/markdown/preview/tables/wrapped-links](https://zed.dev/docs/markdown/unicode)",
+                    None,
+                ),
+                (
+                    "before [https://zed.dev/docs/markdown/preview/tables/wrapped-link-hit-testing-and-selection](https://zed.dev/docs/markdown/links) after",
+                    Some(["before", "after"]),
+                ),
+            ] {
+                let source = format!("| # | Link |\n| --- | {alignment} |\n| 1 | {cell} |\n");
+                let (view, cx) = open_link_interaction_test_window(&source, cx);
+                let rendered = view
+                    .read_with(cx, |view, _| view.rendered_text.borrow().clone())
+                    .expect("table should be rendered");
+                assert_eq!(rendered.links.len(), 1);
+                let link = rendered.links.first().expect("cell should contain a link");
+                assert!(
+                    rendered
+                        .bounds_for_source_range(link.source_range.clone())
+                        .len()
+                        > 1,
+                    "link should wrap: alignment={alignment}, source={source}"
+                );
+                assert_link_hit_testing(&rendered);
+                assert_link_mouse_interactions(&view, &rendered, cx);
+
+                if let Some(surrounding_words) = surrounding_words {
+                    let positions = surrounding_words.map(|word| {
+                        let start = source.find(word).expect("cell should contain plain text");
+                        rendered
+                            .bounds_for_source_range(start..start + word.len())
+                            .into_iter()
+                            .next()
+                            .expect("plain text should have bounds")
+                            .center()
+                    });
+                    assert_non_link_mouse_interactions(&view, &rendered, positions, cx);
+                }
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn test_wrapped_table_link_hover_click_and_resize(cx: &mut TestAppContext) {
+        let source = format!("Before\n\n{WRAPPED_LINK_TABLE}\nAfter");
+        let (view, cx) = open_link_interaction_test_window(&source, cx);
+        let rendered_text = view.read_with(cx, |view, _| view.rendered_text.clone());
+
+        for width in [1200., 240., 360., 1200.] {
+            *rendered_text.borrow_mut() = None;
+            cx.simulate_resize(size(px(width), px(1600.)));
+            cx.run_until_parked();
+            let rendered = rendered_text
+                .borrow()
+                .clone()
+                .expect("markdown should be rendered again after resizing");
+            assert_eq!(rendered.links.len(), 2);
+            let first_link = rendered.links.first().expect("table should contain links");
+            let row_count = rendered
+                .bounds_for_source_range(first_link.source_range.clone())
+                .len();
+            if width < 1200. {
+                assert!(row_count > 1);
+            } else {
+                assert_eq!(row_count, 1);
+            }
+            assert_link_mouse_interactions(&view, &rendered, cx);
+
+            let before_bounds = rendered
+                .bounds_for_source_range(0.."Before".len())
+                .into_iter()
+                .next()
+                .expect("paragraph should have bounds");
+            let number_start = source.find("| 1 |").expect("table should contain row 1") + 2;
+            let number_bounds = rendered
+                .bounds_for_source_range(number_start..number_start + 1)
+                .into_iter()
+                .next()
+                .expect("number should have bounds");
+            let header_bounds = rendered
+                .lines
+                .iter()
+                .find(|line| line.layout.text().as_str() == "#")
+                .expect("table should have a header")
+                .layout
+                .bounds();
+            assert!(before_bounds.bottom() < header_bounds.top());
+            let gap_position = point(
+                before_bounds.center().x,
+                (before_bounds.bottom() + header_bounds.top()) / 2.,
+            );
+            assert_non_link_mouse_interactions(
+                &view,
+                &rendered,
+                [before_bounds.center(), number_bounds.center(), gap_position],
+                cx,
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn test_hit_testing_outside_text_preserves_source_indices(cx: &mut TestAppContext) {
+        let empty = render_markdown("", cx);
+        assert_eq!(
+            empty.source_index_for_position(point(px(0.), px(0.))),
+            Err(0)
+        );
+
+        let rendered = render_markdown("First\n\nSecond", cx);
+        let mut lines = rendered.lines.iter();
+        let first = lines.next().expect("first paragraph should be rendered");
+        let second = lines.next().expect("second paragraph should be rendered");
+        let first_bounds = first.layout.bounds();
+        let second_bounds = second.layout.bounds();
+        assert!(first_bounds.bottom() < second_bounds.top());
+        for (position, source_index) in [
+            (
+                point(first_bounds.center().x, first_bounds.top() - px(1.)),
+                0,
+            ),
+            (
+                point(first_bounds.left() - px(1.), first_bounds.center().y),
+                0,
+            ),
+            (
+                point(first_bounds.right() + px(1.), first_bounds.center().y),
+                5,
+            ),
+            (
+                point(
+                    first_bounds.center().x,
+                    (first_bounds.bottom() + second_bounds.top()) / 2.,
+                ),
+                5,
+            ),
+            (
+                point(second_bounds.center().x, second_bounds.bottom() + px(1.)),
+                13,
+            ),
+        ] {
+            assert_eq!(
+                rendered.source_index_for_position(position),
+                Err(source_index)
+            );
+        }
+    }
 
     #[gpui::test]
     fn test_table_columns_are_sized_to_their_content(cx: &mut TestAppContext) {
@@ -5954,81 +6686,10 @@ mod tests {
         );
     }
 
-    #[gpui::test]
-    fn test_table_actions_get_the_table_source_and_keep_its_layout(cx: &mut TestAppContext) {
-        ensure_theme_initialized(cx);
-
-        struct TableView {
-            markdown: Entity<Markdown>,
-            sources: Arc<std::sync::Mutex<Vec<String>>>,
-        }
-
-        impl Render for TableView {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let sources = self.sources.clone();
-                div().size_full().child(
-                    MarkdownElement::new(self.markdown.clone(), MarkdownStyle::default())
-                        .table_actions(Arc::new(move |table, _, _, _| {
-                            sources.lock().unwrap().push(table.to_string());
-                            div().absolute().into_any_element()
-                        })),
-                )
-            }
-        }
-
-        let source = format!("Intro\n\n{REVIEW_TABLE}\nOutro");
-        let sources = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let table_width = |width: f32, cx: &mut TestAppContext| {
-            let window = cx.open_window(size(px(width), px(600.)), |_, cx| {
-                let markdown = cx.new(|cx| Markdown::new(source.clone().into(), None, None, cx));
-                TableView {
-                    markdown,
-                    sources: sources.clone(),
-                }
-            });
-            cx.run_until_parked();
-            gpui::VisualTestContext::from_window(window.into(), cx)
-                .debug_bounds("markdown_table")
-                .expect("table should have been rendered")
-                .size
-                .width
-        };
-
-        assert!(table_width(800., cx) < px(800.));
-        assert_eq!(table_width(400., cx), px(400.));
-        assert_eq!(
-            sources.lock().unwrap().last().map(String::as_str),
-            Some(REVIEW_TABLE.trim_end())
-        );
-    }
-
-    #[test]
-    fn test_table_markdown_drops_the_enclosing_block_markers() {
-        let plain = "| a | b |\n|---|---|\n| 1 | 2 |\n";
-        assert_eq!(table_markdown(plain, 0..plain.len()), plain.trim_end());
-
-        let listed = "- item\n\n  | a | b |\n  |---|---|\n  | 1 | 2 |\n";
-        let start = listed.find('|').unwrap();
-        assert_eq!(
-            table_markdown(listed, start..listed.len()),
-            "| a | b |\n|---|---|\n| 1 | 2 |"
-        );
-
-        let quoted = "> | a | b |\n> |---|---|\n> | 1 | 2 |\n";
-        let start = quoted.find('|').unwrap();
-        assert_eq!(
-            table_markdown(quoted, start..quoted.len()),
-            "| a | b |\n|---|---|\n| 1 | 2 |"
-        );
-    }
-
     #[test]
     fn test_table_state_current_cell_alignment_centers_headers() {
         let mut table = TableState::default();
-        table.start(
-            vec![Alignment::Left, Alignment::Right, Alignment::None],
-            0..0,
-        );
+        table.start(vec![Alignment::Left, Alignment::Right, Alignment::None]);
 
         table.start_head();
         for _ in 0..3 {
@@ -6054,6 +6715,221 @@ mod tests {
     fn test_table_state_current_cell_alignment_outside_table() {
         let table = TableState::default();
         assert_eq!(table.current_cell_alignment(), None);
+    }
+
+    #[test]
+    fn test_table_state_tracks_whether_inside_a_cell() {
+        let mut table = TableState::default();
+        assert!(!table.in_cell);
+
+        table.start(vec![Alignment::Left]);
+        assert!(!table.in_cell);
+        table.start_head();
+        table.start_cell();
+        assert!(table.in_cell);
+        table.end_cell();
+        assert!(!table.in_cell);
+        table.end_head();
+
+        table.start_row();
+        table.start_cell();
+        assert!(table.in_cell);
+        table.end();
+        assert!(!table.in_cell);
+    }
+
+    #[gpui::test]
+    fn test_images_in_table_cells_follow_column_alignment(cx: &mut TestAppContext) {
+        let source = "| Left column | Center column | Right column | Tall |\n\
+                      |:---|:---:|---:|:---|\n\
+                      | ![](icon.png) | ![](icon.png) | ![](icon.png) | ![](tall.png) |";
+        let mut cx = render_image_layout(source, cx);
+        let selectors = image_selectors(source);
+        let [left_image, center_image, right_image, _] = selectors.as_slice() else {
+            panic!("expected four images, found {}", selectors.len());
+        };
+
+        let mut gaps = |image: &'static str, cell: &'static str| {
+            let image = cx.debug_bounds(image).expect("image should be rendered");
+            let cell = cx.debug_bounds(cell).expect("cell should be rendered");
+            (
+                image.left() - cell.left(),
+                cell.right() - image.right(),
+                image.top() - cell.top(),
+                cell.bottom() - image.bottom(),
+                cell.size.height,
+            )
+        };
+        let left = gaps(left_image, "markdown_table_cell_0_0");
+        let center = gaps(center_image, "markdown_table_cell_0_1");
+        let right = gaps(right_image, "markdown_table_cell_0_2");
+
+        assert!(
+            left.0 < px(8.) && left.1 > px(20.),
+            "image in a left-aligned column should sit at the left edge: {left:?}"
+        );
+        assert!(
+            (center.0 - center.1).abs() <= px(1.5) && center.0 > px(8.),
+            "image in a center-aligned column should be horizontally centered: {center:?}"
+        );
+        assert!(
+            right.1 < px(8.) && right.0 > px(20.),
+            "image in a right-aligned column should sit at the right edge: {right:?}"
+        );
+
+        for (column, gaps) in [("left", left), ("center", center), ("right", right)] {
+            assert!(
+                gaps.4 > px(60.),
+                "the tall image should make the row taller than the icon: {gaps:?}"
+            );
+            assert!(
+                (gaps.2 - gaps.3).abs() <= px(1.5),
+                "image in the {column} column should be vertically centered in a tall row: {gaps:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn test_images_outside_tables_keep_top_alignment(cx: &mut TestAppContext) {
+        let source = "![](icon.png)![](tall.png)";
+        let mut cx = render_image_layout(source, cx);
+        let selectors = image_selectors(source);
+        let [icon, tall_image] = selectors.as_slice() else {
+            panic!("expected two images, found {}", selectors.len());
+        };
+
+        let icon = cx.debug_bounds(icon).expect("icon should be rendered");
+        let tall_image = cx
+            .debug_bounds(tall_image)
+            .expect("tall image should be rendered");
+        assert_eq!(
+            icon.top(),
+            tall_image.top(),
+            "images in a paragraph should stay top-aligned"
+        );
+        assert!(icon.left() < tall_image.left());
+    }
+
+    fn leading_image_and_container_bounds(
+        source: &'static str,
+        cx: &mut TestAppContext,
+    ) -> (Bounds<Pixels>, Bounds<Pixels>) {
+        let mut cx = render_image_layout(source, cx);
+        let image = cx
+            .debug_bounds("markdown_image_0")
+            .expect("image should be rendered");
+        let container = cx
+            .debug_bounds("inner")
+            .expect("markdown container should be rendered");
+        (image, container)
+    }
+
+    #[gpui::test]
+    fn test_images_in_html_blocks_follow_text_align(cx: &mut TestAppContext) {
+        for (source, expected_alignment) in [
+            (r#"<p><img src="icon.png"></p>"#, TextAlign::Left),
+            (
+                r#"<p align="center"><img src="icon.png"></p>"#,
+                TextAlign::Center,
+            ),
+            (
+                r#"<p align="right"><img src="icon.png"></p>"#,
+                TextAlign::Right,
+            ),
+            (
+                r#"<p style="text-align: center"><a href="https://zed.dev"><img src="icon.png"></a></p>"#,
+                TextAlign::Center,
+            ),
+        ] {
+            let (image, container) = leading_image_and_container_bounds(source, cx);
+            let left_gap = image.left() - container.left();
+            let right_gap = container.right() - image.right();
+            let aligned = match expected_alignment {
+                TextAlign::Left => left_gap < px(1.) && right_gap > px(100.),
+                TextAlign::Center => (left_gap - right_gap).abs() <= px(1.5) && left_gap > px(100.),
+                TextAlign::Right => right_gap < px(1.) && left_gap > px(100.),
+            };
+            assert!(
+                aligned,
+                "image in {source:?} should be {expected_alignment:?} aligned: \
+                 left gap {left_gap:?}, right gap {right_gap:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn test_wide_images_shrink_to_fit_container(cx: &mut TestAppContext) {
+        for source in [
+            "![](wide.png)",
+            r#"<p align="center"><img src="wide.png"></p>"#,
+        ] {
+            let (image, container) = leading_image_and_container_bounds(source, cx);
+            assert!(
+                image.left() >= container.left() && image.right() <= container.right(),
+                "image in {source:?} should not overflow its container: \
+                 image {image:?}, container {container:?}"
+            );
+            // The wrapper is clamped to the container even when the image inside it overflows,
+            // so check that the 10px tall image was scaled down along with its width.
+            assert!(
+                image.size.height < px(10.),
+                "image in {source:?} should scale down proportionally: image {image:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn test_first_rendered_block_has_no_top_margin(cx: &mut TestAppContext) {
+        let mut heading_top = |source: &'static str| {
+            let mut cx = render_image_layout(source, cx);
+            let selectors = image_selectors(source);
+            let [image] = selectors.as_slice() else {
+                panic!("expected one image, found {}", selectors.len());
+            };
+            cx.debug_bounds(image)
+                .expect("image should be rendered")
+                .top()
+        };
+
+        // Leading blank lines and comments render nothing, so the heading after them is the
+        // first rendered block. Its top margin would otherwise collapse through the empty
+        // blocks before it and push everything below it down.
+        let expected = heading_top("# ![](icon.png)");
+        for source in [
+            "\n# ![](icon.png)",
+            "<!-- comment -->\n\n# ![](icon.png)",
+            "<!--\nmulti-line\ncomment\n-->\n\n# ![](icon.png)",
+            "<!-- one -->\n<!-- two -->\n\n# ![](icon.png)",
+            "[zed]: https://zed.dev\n\n# ![](icon.png)",
+        ] {
+            assert_eq!(
+                heading_top(source),
+                expected,
+                "heading in {source:?} should sit at the top like it does without the leading content"
+            );
+        }
+    }
+
+    #[test]
+    fn test_collect_image_alt_text() {
+        let alt_text = |markdown: &str| {
+            let events = parse_markdown_with_options(markdown, false, false, false).events;
+            let image_start = events
+                .iter()
+                .position(|(_, event)| {
+                    matches!(event, MarkdownEvent::Start(MarkdownTag::Image { .. }))
+                })
+                .expect("markdown should contain an image");
+            collect_image_alt_text(&events[image_start..], markdown)
+        };
+
+        assert_eq!(alt_text("![Zed logo](logo.png)"), Some("Zed logo".into()));
+        assert_eq!(alt_text("![Zed *logo*](logo.png)"), Some("Zed logo".into()));
+        assert_eq!(
+            alt_text("![logo](logo.png) trailing text"),
+            Some("logo".into())
+        );
+        assert_eq!(alt_text("![](logo.png) trailing text"), None);
     }
 
     #[test]
@@ -6290,7 +7166,7 @@ mod tests {
             LanguageConfig {
                 name: "JavaScript".into(),
                 matcher: (LanguageMatcher {
-                    path_suffixes: vec!["js".to_string()],
+                    path_suffixes: vec!["js".into()],
                     ..Default::default()
                 })
                 .into(),
@@ -6351,10 +7227,6 @@ mod tests {
             selected_text,
             "Hello world\nThis is a test\nwith multiple lines"
         );
-    }
-
-    fn nbsp(n: usize) -> String {
-        "\u{00A0}".repeat(n)
     }
 
     #[test]
@@ -6442,14 +7314,6 @@ mod tests {
         assert_eq!(Markdown::escape("עברית `code`"), r"עברית \`code\`");
         // Non-ASCII followed by ASCII punctuation
         assert_eq!(Markdown::escape("Test: тест"), r"Test\: тест");
-    }
-
-    fn has_code_block(markdown: &str) -> bool {
-        let parsed_data = parse_markdown_with_options(markdown, false, false, false);
-        parsed_data
-            .events
-            .iter()
-            .any(|(_, event)| matches!(event, MarkdownEvent::Start(MarkdownTag::CodeBlock { .. })))
     }
 
     #[test]
@@ -6829,53 +7693,6 @@ mod tests {
         });
     }
 
-    fn failing_image_source() -> ImageSource {
-        ImageSource::Custom(Arc::new(|_, _| {
-            Some(Err(gpui::ImageCacheError::Asset(
-                "failed to load image".into(),
-            )))
-        }))
-    }
-
-    fn loaded_image_source() -> ImageSource {
-        let buffer = image::ImageBuffer::from_pixel(16, 16, image::Rgba([0, 0, 0, 255]));
-        ImageSource::Render(Arc::new(gpui::RenderImage::new(SmallVec::from_elem(
-            image::Frame::new(buffer),
-            1,
-        ))))
-    }
-
-    fn open_markdown_image_test_window<'a>(
-        source: &str,
-        image_source: ImageSource,
-        cx: &'a mut TestAppContext,
-    ) -> &'a mut gpui::VisualTestContext {
-        struct ImageTestView {
-            markdown: Entity<Markdown>,
-            image_source: ImageSource,
-        }
-
-        impl Render for ImageTestView {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-                let image_source = self.image_source.clone();
-                div().size_full().child(
-                    MarkdownElement::new(self.markdown.clone(), MarkdownStyle::default())
-                        .image_resolver(move |_, _| Some(image_source.clone())),
-                )
-            }
-        }
-
-        ensure_theme_initialized(cx);
-
-        let source = source.to_string();
-        let (_, cx) = cx.add_window_view(|_, cx| ImageTestView {
-            markdown: cx.new(|cx| Markdown::new(source.into(), None, None, cx)),
-            image_source,
-        });
-        cx.run_until_parked();
-        cx
-    }
-
     #[gpui::test]
     fn test_clicking_image_fallback_opens_image_url(cx: &mut TestAppContext) {
         let cx = open_markdown_image_test_window(
@@ -6919,42 +7736,6 @@ mod tests {
             cx.opened_url(),
             Some("https://example.com/link".to_string())
         );
-    }
-
-    #[track_caller]
-    fn assert_mappings(rendered: &RenderedText, expected: Vec<Vec<(usize, usize)>>) {
-        assert_eq!(rendered.lines.len(), expected.len(), "line count mismatch");
-        for (line_ix, line_mappings) in expected.into_iter().enumerate() {
-            let line = &rendered.lines[line_ix];
-
-            assert!(
-                line.source_mappings.windows(2).all(|mappings| {
-                    mappings[0].source_index < mappings[1].source_index
-                        && mappings[0].rendered_index < mappings[1].rendered_index
-                }),
-                "line {} has duplicate mappings: {:?}",
-                line_ix,
-                line.source_mappings
-            );
-
-            for (rendered_ix, source_ix) in line_mappings {
-                assert_eq!(
-                    line.source_index_for_rendered_index(rendered_ix),
-                    source_ix,
-                    "line {}, rendered_ix {}",
-                    line_ix,
-                    rendered_ix
-                );
-
-                assert_eq!(
-                    line.rendered_index_for_source_index(source_ix),
-                    rendered_ix,
-                    "line {}, source_ix {}",
-                    line_ix,
-                    source_ix
-                );
-            }
-        }
     }
 
     #[gpui::test]
@@ -7028,6 +7809,56 @@ mod tests {
             h3_line_height > body_line_height,
             "H3 line height ({h3_line_height:?}) should be greater than body text ({body_line_height:?})"
         );
+    }
+
+    #[gpui::test]
+    fn test_markdown_preview_heading_font_weight_defaults_to_semibold(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+
+        assert_eq!(
+            preview_heading_weights(cx, MarkdownFont::Preview),
+            [FontWeight::SEMIBOLD; 6]
+        );
+    }
+
+    #[gpui::test]
+    fn test_markdown_preview_heading_font_weight_follows_setting(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings
+                        .markdown_preview
+                        .get_or_insert_default()
+                        .heading_font_weight = Some(400.0.into());
+                });
+            });
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            preview_heading_weights(cx, MarkdownFont::Preview),
+            [FontWeight::NORMAL; 6]
+        );
+
+        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        cx.update(|window, cx| {
+            let editor_style = MarkdownStyle::themed(MarkdownFont::Editor, window, cx);
+            assert!(
+                editor_style.heading_level_styles.is_none(),
+                "the preview heading weight must not leak into editor markdown"
+            );
+            let agent_style = MarkdownStyle::themed(MarkdownFont::Agent, window, cx);
+            let agent_h1 = agent_style
+                .heading_level_styles
+                .and_then(|levels| levels.h1)
+                .expect("agent markdown defines an h1 style");
+            assert_eq!(
+                agent_h1.font_weight, None,
+                "the preview heading weight must not leak into agent markdown"
+            );
+        });
     }
 
     #[gpui::test]
@@ -7214,11 +8045,12 @@ mod tests {
             (event_position, right_cell_bounds)
         };
 
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: event_position,
             delta: ScrollDelta::Pixels(point(px(-100.), px(0.))),
             modifiers: Modifiers::default(),
             touch_phase: TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
         });
         cx.run_until_parked();
 
@@ -7310,11 +8142,12 @@ mod tests {
         assert_eq!(visible_bounds.left(), quad_bounds.left());
         let event_position = visible_bounds.center();
 
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: event_position,
             delta: ScrollDelta::Pixels(point(px(-100.), px(0.))),
             modifiers: Modifiers::default(),
             touch_phase: TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
         });
         cx.run_until_parked();
 
@@ -7323,6 +8156,1032 @@ mod tests {
         assert!(quad_bounds.left() < px(0.));
         assert!(visible_bounds.left() >= px(0.));
         assert!(visible_bounds.right() <= window_width);
+    }
+
+    #[gpui::test]
+    fn test_search_and_selection_below_aligned_inline_code(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        for alignment in ["---", ":---:", "---:"] {
+            for text in ["xx", "é中🙂"] {
+                let source = format!(
+                    "| WWWWWWWWWWWWWWWWWWWWWWWWWWWWWW |\n| {alignment} |\n| ~~`{text}`~~ |\n"
+                );
+                let start = source.find(text).expect("inline code is present");
+                let range = start..start + text.len();
+                let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
+                markdown.update(cx, |markdown, cx| {
+                    markdown.selection.start = range.start;
+                    markdown.selection.end = range.end;
+                    markdown.set_search_highlights(vec![range], None, cx);
+                });
+                let (_, cx) = cx.add_window_view(move |_, _| MarkdownTestView {
+                    markdown,
+                    style: MarkdownStyle {
+                        inline_code: TextStyleRefinement {
+                            background_color: Some(gpui::green()),
+                            ..TextStyleRefinement::default()
+                        },
+                        selection_background_color: gpui::red(),
+                        ..MarkdownStyle::default()
+                    },
+                    code_span_link: None,
+                    rendered_text: Rc::new(RefCell::new(None)),
+                });
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let quads = window.painted_quads();
+                    let selection_bounds = quads
+                        .iter()
+                        .find(|quad| quad.background == Background::from(gpui::red()))
+                        .expect("selection is painted")
+                        .bounds;
+                    let order_for_color = |color| {
+                        let orders = quads
+                            .iter()
+                            .filter(|quad| {
+                                quad.background == Background::from(color)
+                                    && quad.bounds.intersects(&selection_bounds)
+                            })
+                            .map(|quad| quad.order)
+                            .collect::<Vec<_>>();
+                        assert_eq!(orders.len(), 1);
+                        orders[0]
+                    };
+                    let chip_order = order_for_color(gpui::green());
+                    let search_order = order_for_color(cx.theme().colors().search_match_background);
+                    let selection_order = order_for_color(gpui::red());
+                    let text_order = window
+                        .painted_underlines()
+                        .iter()
+                        .map(|underline| underline.order)
+                        .min()
+                        .expect("strikethrough is painted");
+                    assert!(chip_order < search_order);
+                    assert!(search_order < selection_order);
+                    assert!(
+                        selection_order < text_order,
+                        "alignment={alignment}, text={text}, selection={selection_order}, glyphs={text_order}",
+                    );
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn test_search_highlights_are_painted_between_text_backgrounds_and_glyphs(
+        cx: &mut TestAppContext,
+    ) {
+        ensure_theme_initialized(cx);
+        let source = "~~[struck](https://zed.dev) through~~";
+        let highlight_start = source
+            .find("struck")
+            .expect("highlighted text should be present");
+        let highlight_range = highlight_start..highlight_start + "struck".len();
+        let run_background_color = gpui::red();
+
+        let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
+        markdown.update(cx, |markdown, cx| {
+            markdown.set_search_highlights(vec![highlight_range], None, cx);
+        });
+        let (_, cx) = cx.add_window_view(move |_, _| MarkdownTestView {
+            markdown,
+            style: MarkdownStyle {
+                link: TextStyleRefinement {
+                    background_color: Some(run_background_color),
+                    ..Default::default()
+                },
+                ..MarkdownStyle::default()
+            },
+            code_span_link: None,
+            rendered_text: Rc::new(RefCell::new(None)),
+        });
+        cx.run_until_parked();
+
+        let highlight_color = cx.update(|_, cx| cx.theme().colors().search_match_background);
+        cx.update(|window, _| {
+            let quads = window.painted_quads();
+            let order_of_quad_with = |color: Hsla| {
+                quads
+                    .iter()
+                    .find(|quad| quad.background == color.into())
+                    .map(|quad| quad.order)
+            };
+            let run_background_order =
+                order_of_quad_with(run_background_color).expect("link background should be painted");
+            let highlight_order =
+                order_of_quad_with(highlight_color).expect("search highlight should be painted");
+            // Strikethroughs are painted in the same layer as the glyphs
+            let text_order = window
+                .painted_underlines()
+                .iter()
+                .map(|underline| underline.order)
+                .min()
+                .expect("strikethrough should be painted");
+            assert!(
+                run_background_order < highlight_order,
+                "text run backgrounds must not cover search highlights"
+            );
+            assert!(
+                highlight_order < text_order,
+                "search highlight must be drawn below the text, otherwise opaque theme colors hide it"
+            );
+        });
+    }
+
+    #[test]
+    fn test_runs_differing_only_in_background_are_shaped_separately() {
+        let text_system = Arc::new(FontRunRecordingTextSystem {
+            text_system: NoopTextSystem,
+            shaped_lines: Mutex::default(),
+        });
+        let mut cx = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            text_system.clone(),
+        );
+        ensure_theme_initialized(&mut cx);
+        // Only the link background distinguishes `f` from its neighbors, so the
+        // run boundaries around it must survive shaping to keep `f` and `i` from
+        // forming a ligature across them
+        let source = "a[f](https://zed.dev)i b";
+        let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
+        let (_, cx) = cx.add_window_view(move |_, _| MarkdownTestView {
+            markdown,
+            style: MarkdownStyle {
+                link: TextStyleRefinement {
+                    background_color: Some(gpui::red()),
+                    ..Default::default()
+                },
+                ..MarkdownStyle::default()
+            },
+            code_span_link: None,
+            rendered_text: Rc::new(RefCell::new(None)),
+        });
+        cx.run_until_parked();
+
+        let shaped_lines = text_system
+            .shaped_lines
+            .lock()
+            .expect("shaped lines lock should not be poisoned");
+        let (_, font_run_lengths) = shaped_lines
+            .iter()
+            .rev()
+            .find(|(text, _)| text == "afi b")
+            .expect("paragraph should be shaped");
+        assert_eq!(font_run_lengths, &[1, 1, 3]);
+    }
+
+    #[gpui::test]
+    fn test_copy_button_copies_commonmark_code_block_content(cx: &mut TestAppContext) {
+        struct CopyButtonTestView {
+            markdown: Entity<Markdown>,
+        }
+
+        impl Render for CopyButtonTestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    MarkdownElement::new(self.markdown.clone(), MarkdownStyle::default())
+                        .code_block_renderer(CodeBlockRenderer::Default {
+                            copy_button_visibility: CopyButtonVisibility::AlwaysVisible,
+                            wrap_button_visibility: WrapButtonVisibility::Hidden,
+                            border: false,
+                        }),
+                )
+            }
+        }
+
+        ensure_theme_initialized(cx);
+
+        // Written before each click so a click that copies nothing can't pass by
+        // leaving the previous block's text on the clipboard.
+        const NOT_COPIED: &str = "<copy button did not write to the clipboard>";
+
+        let mut failures = Vec::new();
+        for (example, source, expected_blocks) in COMMONMARK_CODE_BLOCK_EXAMPLES {
+            let markdown = cx.new(|cx| Markdown::new(source.to_string().into(), None, None, cx));
+            let (_, window_cx) = cx.add_window_view(|_, _| CopyButtonTestView {
+                markdown: markdown.clone(),
+            });
+            window_cx.run_until_parked();
+
+            let code_block_ends = markdown.read_with(window_cx, |markdown, _| {
+                markdown
+                    .parsed_markdown()
+                    .events()
+                    .iter()
+                    .filter(|(_, event)| {
+                        matches!(event, MarkdownEvent::End(MarkdownTagEnd::CodeBlock))
+                    })
+                    .map(|(range, _)| range.end)
+                    .collect::<Vec<_>>()
+            });
+
+            if code_block_ends.len() != expected_blocks.len() {
+                failures.push(format!(
+                    "example {example}: rendered {} code blocks, expected {}\n  markdown: {source:?}",
+                    code_block_ends.len(),
+                    expected_blocks.len()
+                ));
+                continue;
+            }
+
+            for (block_index, (code_block_end, expected)) in code_block_ends
+                .iter()
+                .zip(expected_blocks.iter())
+                .enumerate()
+            {
+                let block_number = block_index + 1;
+                // `debug_bounds` only accepts `&'static str`, and leaking a few short
+                // strings is harmless in a test.
+                let selector: &'static str =
+                    format!("markdown_code_block_buttons_{code_block_end}").leak();
+                let Some(copy_button) = window_cx.debug_bounds(selector) else {
+                    failures.push(format!(
+                        "example {example}, code block {block_number}: no copy button rendered\n  markdown: {source:?}"
+                    ));
+                    continue;
+                };
+
+                window_cx.write_to_clipboard(ClipboardItem::new_string(NOT_COPIED.to_string()));
+                window_cx.simulate_click(copy_button.center(), gpui::Modifiers::default());
+
+                // An empty code block must still copy a text entry, rather than
+                // accepting unrelated clipboard entries as an empty string.
+                let copied =
+                    window_cx
+                        .read_from_clipboard()
+                        .and_then(|clipboard_item| match clipboard_item.entries() {
+                            [gpui::ClipboardEntry::String(clipboard_string)] => {
+                                Some(clipboard_string.text().clone())
+                            }
+                            _ => None,
+                        });
+
+                if copied.as_deref() != Some(*expected) {
+                    failures.push(format!(
+                        "example {example}, code block {block_number}: https://spec.commonmark.org/0.31.2/#example-{example}\n  markdown: {source:?}\n  expected: {expected:?}\n  copied:   {copied:?}"
+                    ));
+                }
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "{} code blocks copied the wrong text across {} CommonMark examples:\n\n{}",
+            failures.len(),
+            COMMONMARK_CODE_BLOCK_EXAMPLES.len(),
+            failures.join("\n\n")
+        );
+    }
+
+    const WRAPPED_LINK_TABLE: &str = indoc::indoc! {r#"
+        | # | Link |
+        | --- | --- |
+        | 1 | [https://zed.dev/docs/markdown/preview/tables/wrapped-link-hit-testing-and-selection](https://zed.dev/docs/markdown/preview/tables/wrapped-link-hit-testing-and-selection) |
+        | 2 | [https://zed.dev/docs/editor/appearance/themes/configuring-editor-colors](https://zed.dev/docs/editor/appearance/themes/configuring-editor-colors) |
+    "#};
+
+    fn wrapped_link_table_with_columns(
+        column_count: usize,
+        link_column: usize,
+        alignment: &str,
+    ) -> String {
+        let mut headers = vec!["Value"; column_count];
+        *headers
+            .get_mut(link_column)
+            .expect("link column should exist") = "Link";
+        let mut source = format!(
+            "Before\n\n| {} |\n| {} |\n",
+            headers.join(" | "),
+            vec![alignment; column_count].join(" | ")
+        );
+        for (number, url) in [
+            (
+                "1",
+                "https://zed.dev/docs/markdown/preview/tables/wrapped-link-hit-testing-and-selection",
+            ),
+            (
+                "2",
+                "https://zed.dev/docs/editor/appearance/themes/configuring-editor-colors",
+            ),
+        ] {
+            let mut cells = vec![number.to_string(); column_count];
+            *cells
+                .get_mut(link_column)
+                .expect("link column should exist") = format!("[{url}]({url})");
+            source.push_str(&format!("| {} |\n", cells.join(" | ")));
+        }
+        source.push_str("\nAfter");
+        source
+    }
+
+    fn link_bounds_for_visual_rows(
+        rendered: &RenderedText,
+        link: &RenderedLink,
+    ) -> Vec<Bounds<Pixels>> {
+        let bounds = rendered.bounds_for_source_range(link.source_range.clone());
+        assert!(!bounds.is_empty(), "link should have bounds: {link:?}");
+        let mut row_tops = Vec::new();
+        for line in rendered.lines.iter() {
+            for (rendered_index, character) in line.layout.text().char_indices() {
+                let source_index = line.source_index_for_rendered_index(rendered_index);
+                if link.source_range.contains(&source_index) {
+                    // GPUI assigns wrap boundary indices to the preceding row, so use character ends.
+                    let position = line
+                        .layout
+                        .position_for_index(rendered_index + character.len_utf8())
+                        .expect("link character should have a layout position");
+                    if row_tops.last() != Some(&position.y) {
+                        row_tops.push(position.y);
+                    }
+                }
+            }
+        }
+        assert_eq!(bounds.len(), row_tops.len(), "missing link rows: {link:?}");
+        for (bounds, row_top) in bounds.iter().zip(row_tops) {
+            assert!(
+                (bounds.top() - row_top).abs() < px(0.01),
+                "bounds should cover every visual link row: {link:?}"
+            );
+        }
+        bounds
+    }
+
+    fn assert_link_hit_testing(rendered: &RenderedText) {
+        assert!(!rendered.links.is_empty(), "markdown should contain links");
+        for link in rendered.links.iter() {
+            for bounds in link_bounds_for_visual_rows(rendered, link) {
+                let position = bounds.center();
+                let source_index = rendered
+                    .source_index_for_position(position)
+                    .expect("position inside a link should hit text");
+                assert_eq!(
+                    rendered.link_for_source_index(source_index),
+                    Some(link),
+                    "wrong link at {position:?}"
+                );
+            }
+        }
+    }
+
+    fn assert_link_mouse_interactions(
+        view: &Entity<LinkInteractionTestView>,
+        rendered: &RenderedText,
+        cx: &mut VisualTestContext,
+    ) {
+        assert!(!rendered.links.is_empty(), "markdown should contain links");
+        let markdown = view.read_with(cx, |view, _| view.markdown.clone());
+        let hovered_urls = view.read_with(cx, |view, _| view.hovered_urls.clone());
+        let opened_urls = view.read_with(cx, |view, _| view.opened_urls.clone());
+        let viewport =
+            cx.update(|window, _| Bounds::new(point(px(0.), px(0.)), window.viewport_size()));
+        for link in rendered.links.iter() {
+            for bounds in link_bounds_for_visual_rows(rendered, link) {
+                let position = bounds.center();
+                assert!(
+                    viewport.contains(&position),
+                    "link should be visible at {position:?}"
+                );
+                hovered_urls.borrow_mut().clear();
+                opened_urls.borrow_mut().clear();
+                markdown.read_with(cx, |markdown, _| assert!(markdown.pressed_link.is_none()));
+                cx.simulate_mouse_move(position, None, Modifiers::default());
+                assert_eq!(
+                    hovered_urls.borrow().as_slice(),
+                    &[Some(link.destination_url.clone())],
+                    "mouse move should report this link exactly once at {position:?}"
+                );
+                assert!(opened_urls.borrow().is_empty());
+                cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::default());
+                assert!(opened_urls.borrow().is_empty());
+                markdown.read_with(cx, |markdown, _| {
+                    assert_eq!(markdown.pressed_link.as_ref(), Some(link));
+                });
+                cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
+                assert_eq!(
+                    opened_urls.borrow().as_slice(),
+                    std::slice::from_ref(&link.destination_url),
+                    "click should open this link exactly once at {position:?}"
+                );
+                markdown.read_with(cx, |markdown, _| assert!(markdown.pressed_link.is_none()));
+            }
+        }
+    }
+
+    fn assert_non_link_mouse_interactions(
+        view: &Entity<LinkInteractionTestView>,
+        rendered: &RenderedText,
+        positions: impl IntoIterator<Item = Point<Pixels>>,
+        cx: &mut VisualTestContext,
+    ) {
+        let hovered_urls = view.read_with(cx, |view, _| view.hovered_urls.clone());
+        let opened_urls = view.read_with(cx, |view, _| view.opened_urls.clone());
+        let viewport =
+            cx.update(|window, _| Bounds::new(point(px(0.), px(0.)), window.viewport_size()));
+        let mut checked_position_count = 0;
+        for position in positions {
+            checked_position_count += 1;
+            assert!(
+                viewport.contains(&position),
+                "non-link position should be visible at {position:?}"
+            );
+            assert!(
+                rendered
+                    .source_index_for_position(position)
+                    .ok()
+                    .and_then(|source_index| rendered.link_for_source_index(source_index))
+                    .is_none(),
+                "position should not hit a link: {position:?}"
+            );
+            hovered_urls.borrow_mut().clear();
+            opened_urls.borrow_mut().clear();
+            cx.simulate_mouse_move(position, None, Modifiers::default());
+            assert_eq!(hovered_urls.borrow().as_slice(), &[None]);
+            assert!(opened_urls.borrow().is_empty());
+            cx.simulate_click(position, Modifiers::default());
+            assert!(opened_urls.borrow().is_empty());
+        }
+        assert!(
+            checked_position_count > 0,
+            "non-link positions should be tested"
+        );
+    }
+
+    struct LinkInteractionTestView {
+        markdown: Entity<Markdown>,
+        rendered_text: Rc<RefCell<Option<RenderedText>>>,
+        hovered_urls: Rc<RefCell<Vec<Option<SharedString>>>>,
+        opened_urls: Rc<RefCell<Vec<SharedString>>>,
+    }
+
+    impl Render for LinkInteractionTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let hovered_urls = self.hovered_urls.clone();
+            let opened_urls = self.opened_urls.clone();
+            div().size_full().child(CapturingMarkdownElement {
+                markdown_element: MarkdownElement::new(
+                    self.markdown.clone(),
+                    MarkdownStyle::default(),
+                )
+                .on_url_hover(move |url, _, _| hovered_urls.borrow_mut().push(url))
+                .on_url_click(move |url, _, _| opened_urls.borrow_mut().push(url)),
+                rendered_text: self.rendered_text.clone(),
+            })
+        }
+    }
+
+    fn open_link_interaction_test_window<'a>(
+        source: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<LinkInteractionTestView>, &'a mut VisualTestContext) {
+        ensure_theme_initialized(cx);
+        let markdown = cx.new(|cx| Markdown::new(source.to_string().into(), None, None, cx));
+        let (view, cx) = cx.add_window_view(move |_, _| LinkInteractionTestView {
+            markdown,
+            rendered_text: Rc::new(RefCell::new(None)),
+            hovered_urls: Rc::new(RefCell::new(Vec::new())),
+            opened_urls: Rc::new(RefCell::new(Vec::new())),
+        });
+        cx.simulate_resize(size(px(240.), px(1600.)));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    struct TestWindow;
+
+    impl Render for TestWindow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    struct MarkdownTestView {
+        markdown: Entity<Markdown>,
+        style: MarkdownStyle,
+        code_span_link: Option<CodeSpanLinkCallback>,
+        rendered_text: Rc<RefCell<Option<RenderedText>>>,
+    }
+
+    impl Render for MarkdownTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let mut markdown_element =
+                MarkdownElement::new(self.markdown.clone(), self.style.clone());
+            if let Some(code_span_link) = self.code_span_link.clone() {
+                markdown_element =
+                    markdown_element.on_code_span_link(move |text, cx| code_span_link(text, cx));
+            }
+            CapturingMarkdownElement {
+                markdown_element: markdown_element.code_block_renderer(
+                    CodeBlockRenderer::Default {
+                        copy_button_visibility: CopyButtonVisibility::Hidden,
+                        wrap_button_visibility: WrapButtonVisibility::Hidden,
+                        border: false,
+                    },
+                ),
+                rendered_text: self.rendered_text.clone(),
+            }
+        }
+    }
+
+    struct CapturingMarkdownElement {
+        markdown_element: MarkdownElement,
+        rendered_text: Rc<RefCell<Option<RenderedText>>>,
+    }
+
+    impl Element for CapturingMarkdownElement {
+        type RequestLayoutState = RenderedMarkdown;
+        type PrepaintState = Hitbox;
+
+        fn id(&self) -> Option<ElementId> {
+            self.markdown_element.id()
+        }
+
+        fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+            self.markdown_element.source_location()
+        }
+
+        fn request_layout(
+            &mut self,
+            id: Option<&GlobalElementId>,
+            inspector_id: Option<&gpui::InspectorElementId>,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+            self.markdown_element
+                .request_layout(id, inspector_id, window, cx)
+        }
+
+        fn prepaint(
+            &mut self,
+            id: Option<&GlobalElementId>,
+            inspector_id: Option<&gpui::InspectorElementId>,
+            bounds: Bounds<Pixels>,
+            rendered_markdown: &mut Self::RequestLayoutState,
+            window: &mut Window,
+            cx: &mut App,
+        ) -> Self::PrepaintState {
+            self.markdown_element
+                .prepaint(id, inspector_id, bounds, rendered_markdown, window, cx)
+        }
+
+        fn paint(
+            &mut self,
+            id: Option<&GlobalElementId>,
+            inspector_id: Option<&gpui::InspectorElementId>,
+            bounds: Bounds<Pixels>,
+            rendered_markdown: &mut Self::RequestLayoutState,
+            hitbox: &mut Self::PrepaintState,
+            window: &mut Window,
+            cx: &mut App,
+        ) {
+            self.markdown_element.paint(
+                id,
+                inspector_id,
+                bounds,
+                rendered_markdown,
+                hitbox,
+                window,
+                cx,
+            );
+            *self.rendered_text.borrow_mut() = Some(rendered_markdown.text.clone());
+        }
+    }
+
+    fn ensure_theme_initialized(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            if !cx.has_global::<settings::SettingsStore>() {
+                settings::init(cx);
+            }
+            if !cx.has_global::<theme::GlobalTheme>() {
+                theme_settings::init(theme::LoadThemes::JustBase, cx);
+            }
+        });
+    }
+
+    fn render_markdown_entity_in_view(
+        markdown: Entity<Markdown>,
+        style: MarkdownStyle,
+        code_span_link: Option<CodeSpanLinkCallback>,
+        width: Option<Pixels>,
+        cx: &mut TestAppContext,
+    ) -> RenderedText {
+        let rendered_text = Rc::new(RefCell::new(None));
+        let (_, cx) = cx.add_window_view({
+            let rendered_text = rendered_text.clone();
+            move |_, _| MarkdownTestView {
+                markdown,
+                style,
+                code_span_link,
+                rendered_text,
+            }
+        });
+        if let Some(width) = width {
+            cx.simulate_resize(size(width, px(600.)));
+        }
+        cx.run_until_parked();
+
+        rendered_text
+            .borrow()
+            .clone()
+            .expect("markdown should be rendered in the test view")
+    }
+
+    fn render_markdown(markdown: &str, cx: &mut TestAppContext) -> RenderedText {
+        render_markdown_with_language_registry(markdown, None, cx)
+    }
+
+    fn render_markdown_with_code_span_link(
+        markdown: &str,
+        callback: impl Fn(&str, &App) -> Option<SharedString> + 'static,
+        cx: &mut TestAppContext,
+    ) -> RenderedText {
+        render_markdown_with_code_span_link_style(markdown, MarkdownStyle::default(), callback, cx)
+    }
+
+    fn render_markdown_with_code_span_link_style(
+        markdown: &str,
+        style: MarkdownStyle,
+        callback: impl Fn(&str, &App) -> Option<SharedString> + 'static,
+        cx: &mut TestAppContext,
+    ) -> RenderedText {
+        ensure_theme_initialized(cx);
+
+        let markdown = cx.new(|cx| Markdown::new(markdown.to_string().into(), None, None, cx));
+        cx.run_until_parked();
+        render_markdown_entity_in_view(markdown, style, Some(Arc::new(callback)), None, cx)
+    }
+
+    fn render_markdown_with_language_registry(
+        markdown: &str,
+        language_registry: Option<Arc<LanguageRegistry>>,
+        cx: &mut TestAppContext,
+    ) -> RenderedText {
+        render_markdown_with_options(markdown, language_registry, MarkdownOptions::default(), cx)
+    }
+
+    fn render_markdown_at_width(
+        markdown: &str,
+        width: Pixels,
+        cx: &mut TestAppContext,
+    ) -> RenderedText {
+        ensure_theme_initialized(cx);
+
+        let markdown = cx.new(|cx| Markdown::new(markdown.to_string().into(), None, None, cx));
+        cx.run_until_parked();
+        render_markdown_entity_in_view(markdown, MarkdownStyle::default(), None, Some(width), cx)
+    }
+
+    fn render_markdown_with_options(
+        markdown: &str,
+        language_registry: Option<Arc<LanguageRegistry>>,
+        options: MarkdownOptions,
+        cx: &mut TestAppContext,
+    ) -> RenderedText {
+        ensure_theme_initialized(cx);
+
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(
+                markdown.to_string().into(),
+                language_registry,
+                None,
+                options,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        render_markdown_entity_in_view(markdown, MarkdownStyle::default(), None, None, cx)
+    }
+
+    fn rendered_code_chips(
+        markdown: &str,
+        style: MarkdownStyle,
+        cx: &mut TestAppContext,
+    ) -> Vec<(String, Hsla)> {
+        ensure_theme_initialized(cx);
+        let markdown = cx.new(|cx| Markdown::new(markdown.to_string().into(), None, None, cx));
+        cx.run_until_parked();
+        let rendered = render_markdown_entity_in_view(markdown, style, None, None, cx);
+        rendered
+            .lines
+            .iter()
+            .flat_map(|line| {
+                let text = line.layout.text();
+                line.code_chips
+                    .iter()
+                    .map(|(range, color)| (text[range.clone()].to_string(), *color))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn render_markdown_with_image_resolver(
+        markdown: &str,
+        options: MarkdownOptions,
+        resolver: impl Fn(&str, &App) -> Option<ImageSource> + 'static,
+        cx: &mut TestAppContext,
+    ) -> RenderedText {
+        ensure_theme_initialized(cx);
+
+        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        let markdown = cx.new(|cx| {
+            Markdown::new_with_options(markdown.to_string().into(), None, None, options, cx)
+        });
+        cx.run_until_parked();
+        let (rendered, _) = cx.draw(
+            Default::default(),
+            size(px(600.0), px(600.0)),
+            |_window, _cx| {
+                MarkdownElement::new(markdown, MarkdownStyle::default())
+                    .image_resolver(resolver)
+                    .code_block_renderer(CodeBlockRenderer::Default {
+                        copy_button_visibility: CopyButtonVisibility::Hidden,
+                        wrap_button_visibility: WrapButtonVisibility::Hidden,
+                        border: false,
+                    })
+            },
+        );
+        rendered.text
+    }
+
+    fn test_image(cx: &mut TestAppContext) -> Arc<RenderImage> {
+        cx.update(|cx| {
+            cx.svg_renderer()
+                .render_single_frame(
+                    br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>"#,
+                    1.0,
+                )
+                .expect("test svg should render")
+        })
+    }
+
+    const REVIEW_TABLE: &str = concat!(
+        "| ID | Sev | File | Line | Summary |\n",
+        "|---|---|---|---|---|\n",
+        "| R1 | High | src/main.rs | 42 | Unwrap on user input can panic |\n",
+        "| R2 | Low | src/lib.rs | 7 | Prefer iterators over index loops |\n",
+    );
+
+    struct ImageLayoutView {
+        markdown: Entity<Markdown>,
+        icon: Arc<RenderImage>,
+        tall_image: Arc<RenderImage>,
+        wide_image: Arc<RenderImage>,
+    }
+
+    impl Render for ImageLayoutView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let icon = self.icon.clone();
+            let tall_image = self.tall_image.clone();
+            let wide_image = self.wide_image.clone();
+            div().size_full().child(
+                MarkdownElement::new(self.markdown.clone(), MarkdownStyle::default())
+                    .image_resolver(move |dest_url, _| {
+                        let image = match dest_url {
+                            "tall.png" => tall_image.clone(),
+                            "wide.png" => wide_image.clone(),
+                            _ => icon.clone(),
+                        };
+                        Some(ImageSource::Render(image))
+                    }),
+            )
+        }
+    }
+
+    fn render_image_layout(source: &'static str, cx: &mut TestAppContext) -> VisualTestContext {
+        ensure_theme_initialized(cx);
+        let render_svg = |svg: &'static [u8], cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                cx.svg_renderer()
+                    .render_single_frame(svg, 1.0)
+                    .expect("test svg should render")
+            })
+        };
+        let icon = render_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>"#,
+            cx,
+        );
+        let tall_image = render_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="80"></svg>"#,
+            cx,
+        );
+        let wide_image = render_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="10"></svg>"#,
+            cx,
+        );
+        let window = cx.open_window(size(px(800.), px(600.)), |_, cx| {
+            let markdown = cx.new(|cx| {
+                Markdown::new_with_options(
+                    source.into(),
+                    None,
+                    None,
+                    MarkdownOptions {
+                        parse_html: true,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            });
+            ImageLayoutView {
+                markdown,
+                icon,
+                tall_image,
+                wide_image,
+            }
+        });
+        cx.run_until_parked();
+        VisualTestContext::from_window(window.into(), cx)
+    }
+
+    fn image_selectors(source: &str) -> Vec<&'static str> {
+        source
+            .match_indices("![")
+            .map(|(offset, _)| &*format!("markdown_image_{offset}").leak())
+            .collect()
+    }
+
+    fn nbsp(n: usize) -> String {
+        "\u{00A0}".repeat(n)
+    }
+
+    fn has_code_block(markdown: &str) -> bool {
+        let parsed_data = parse_markdown_with_options(markdown, false, false, false);
+        parsed_data
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, MarkdownEvent::Start(MarkdownTag::CodeBlock { .. })))
+    }
+
+    fn failing_image_source() -> ImageSource {
+        ImageSource::Custom(Arc::new(|_, _| {
+            Some(Err(gpui::ImageCacheError::Asset(
+                "failed to load image".into(),
+            )))
+        }))
+    }
+
+    fn loaded_image_source() -> ImageSource {
+        let buffer = image::ImageBuffer::from_pixel(16, 16, image::Rgba([0, 0, 0, 255]));
+        ImageSource::Render(Arc::new(gpui::RenderImage::new(SmallVec::from_elem(
+            image::Frame::new(buffer),
+            1,
+        ))))
+    }
+
+    fn open_markdown_image_test_window<'a>(
+        source: &str,
+        image_source: ImageSource,
+        cx: &'a mut TestAppContext,
+    ) -> &'a mut gpui::VisualTestContext {
+        struct ImageTestView {
+            markdown: Entity<Markdown>,
+            image_source: ImageSource,
+        }
+
+        impl Render for ImageTestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let image_source = self.image_source.clone();
+                div().size_full().child(
+                    MarkdownElement::new(self.markdown.clone(), MarkdownStyle::default())
+                        .image_resolver(move |_, _| Some(image_source.clone())),
+                )
+            }
+        }
+
+        ensure_theme_initialized(cx);
+
+        let source = source.to_string();
+        let (_, cx) = cx.add_window_view(|_, cx| ImageTestView {
+            markdown: cx.new(|cx| Markdown::new(source.into(), None, None, cx)),
+            image_source,
+        });
+        cx.run_until_parked();
+        cx
+    }
+
+    #[track_caller]
+    fn assert_mappings(rendered: &RenderedText, expected: Vec<Vec<(usize, usize)>>) {
+        assert_eq!(rendered.lines.len(), expected.len(), "line count mismatch");
+        for (line_ix, line_mappings) in expected.into_iter().enumerate() {
+            let line = &rendered.lines[line_ix];
+
+            assert!(
+                line.source_mappings.windows(2).all(|mappings| {
+                    mappings[0].source_index < mappings[1].source_index
+                        && mappings[0].rendered_index < mappings[1].rendered_index
+                }),
+                "line {} has duplicate mappings: {:?}",
+                line_ix,
+                line.source_mappings
+            );
+
+            for (rendered_ix, source_ix) in line_mappings {
+                assert_eq!(
+                    line.source_index_for_rendered_index(rendered_ix),
+                    source_ix,
+                    "line {}, rendered_ix {}",
+                    line_ix,
+                    rendered_ix
+                );
+
+                assert_eq!(
+                    line.rendered_index_for_source_index(source_ix),
+                    rendered_ix,
+                    "line {}, source_ix {}",
+                    line_ix,
+                    source_ix
+                );
+            }
+        }
+    }
+
+    fn preview_heading_weights(cx: &mut TestAppContext, font: MarkdownFont) -> [FontWeight; 6] {
+        let (_, cx) = cx.add_window_view(|_, _| TestWindow);
+        cx.update(|window, cx| {
+            let style = MarkdownStyle::themed(font, window, cx);
+            let levels = style
+                .heading_level_styles
+                .expect("preview markdown should define per-level heading styles");
+            [
+                levels.h1, levels.h2, levels.h3, levels.h4, levels.h5, levels.h6,
+            ]
+            .map(|level| {
+                level
+                    .and_then(|level| level.font_weight)
+                    .expect("every preview heading level should set a font weight")
+            })
+        })
+    }
+
+    /// Records the font runs of every line it shapes, delegating everything else.
+    struct FontRunRecordingTextSystem {
+        text_system: NoopTextSystem,
+        shaped_lines: Mutex<Vec<(String, Vec<usize>)>>,
+    }
+
+    impl PlatformTextSystem for FontRunRecordingTextSystem {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
+            self.text_system.add_fonts(fonts)
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            self.text_system.all_font_names()
+        }
+
+        fn font_id(&self, descriptor: &Font) -> anyhow::Result<FontId> {
+            self.text_system.font_id(descriptor)
+        }
+
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            self.text_system.font_metrics(font_id)
+        }
+
+        fn typographic_bounds(
+            &self,
+            font_id: FontId,
+            glyph_id: GlyphId,
+        ) -> anyhow::Result<Bounds<f32>> {
+            self.text_system.typographic_bounds(font_id, glyph_id)
+        }
+
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> anyhow::Result<Size<f32>> {
+            self.text_system.advance(font_id, glyph_id)
+        }
+
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            self.text_system.glyph_for_char(font_id, ch)
+        }
+
+        fn glyph_raster_bounds(
+            &self,
+            params: &RenderGlyphParams,
+        ) -> anyhow::Result<Bounds<DevicePixels>> {
+            self.text_system.glyph_raster_bounds(params)
+        }
+
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> anyhow::Result<(Size<DevicePixels>, Vec<u8>)> {
+            self.text_system.rasterize_glyph(params, raster_bounds)
+        }
+
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            self.shaped_lines
+                .lock()
+                .expect("shaped lines lock should not be poisoned")
+                .push((text.to_string(), runs.iter().map(|run| run.len).collect()));
+            self.text_system.layout_line(text, font_size, runs)
+        }
+
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            self.text_system
+                .recommended_rendering_mode(font_id, font_size)
+        }
     }
 
     /// Renders a paragraph followed by a fenced code block at the given
@@ -7410,98 +9269,268 @@ mod tests {
         cx: &mut TestAppContext,
     ) -> ResolvedHighlights {
         markdown.read_with(cx, |markdown, _| {
-            markdown
-                .parsed_markdown()
+            let parsed = markdown.parsed_markdown();
+            let event_index = parsed
+                .events
+                .iter()
+                .position(|(range, event)| {
+                    range.start == code_start
+                        && matches!(
+                            event,
+                            MarkdownEvent::Text | MarkdownEvent::SubstitutedText(_)
+                        )
+                })
+                .map(MarkdownEventIndex)
+                .expect("code block text event must exist");
+            parsed
                 .code_block_highlights
-                .get(&code_start)
+                .get(&event_index)
                 .expect("code block highlights must be computed during parse")
                 .clone()
         })
     }
 
-    const WRAPPING_ROW_TABLE: &str = concat!(
-        "| File | Summary |\n",
-        "|---|---|\n",
-        "| main.rs | [Unwrap](https://example.com/unwrap) on user input can panic when the input is empty or has odd characters in it |\n",
-    );
+    fn assert_code_block_copy(source: &str, expected: &str, cx: &mut TestAppContext) {
+        struct CodeBlockCopyTestView {
+            markdown: Entity<Markdown>,
+        }
 
-    fn open_table_window<'a>(
-        source: &str,
-        width: Pixels,
-        cx: &'a mut TestAppContext,
-    ) -> (RenderedText, &'a mut gpui::VisualTestContext) {
-        ensure_theme_initialized(cx);
-        let markdown = cx.new(|cx| Markdown::new(source.to_string().into(), None, None, cx));
-        cx.run_until_parked();
-        let rendered_text = Rc::new(RefCell::new(None));
-        let (_, cx) = cx.add_window_view({
-            let rendered_text = rendered_text.clone();
-            move |_, _| MarkdownTestView {
-                markdown,
-                style: MarkdownStyle {
-                    table_cell_padding: point(px(12.), px(12.)),
-                    ..MarkdownStyle::default()
-                },
-                code_span_link: None,
-                rendered_text,
+        impl Render for CodeBlockCopyTestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    MarkdownElement::new(self.markdown.clone(), MarkdownStyle::default())
+                        .code_block_renderer(CodeBlockRenderer::Default {
+                            copy_button_visibility: CopyButtonVisibility::AlwaysVisible,
+                            wrap_button_visibility: WrapButtonVisibility::Hidden,
+                            border: false,
+                        }),
+                )
             }
+        }
+
+        ensure_theme_initialized(cx);
+
+        let source = source.to_string();
+        let (_, cx) = cx.add_window_view(|_, cx| CodeBlockCopyTestView {
+            markdown: cx.new(|cx| Markdown::new(source.into(), None, None, cx)),
         });
-        cx.simulate_resize(size(width, px(600.)));
         cx.run_until_parked();
-        let rendered = rendered_text
-            .borrow()
-            .clone()
-            .expect("markdown should be rendered in the test view");
-        (rendered, cx)
-    }
 
-    fn line_with_text<'a>(rendered: &'a RenderedText, text: &str) -> &'a RenderedLine {
-        rendered
-            .lines
-            .iter()
-            .find(|line| line.layout.text().starts_with(text))
-            .expect("line should be rendered")
-    }
+        let copy_button_bounds = cx
+            .debug_bounds("ICON-Copy")
+            .expect("copy code button should be rendered");
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            "<copy button did not write to the clipboard>".to_string(),
+        ));
+        cx.simulate_click(copy_button_bounds.center(), Modifiers::default());
 
-    #[gpui::test]
-    fn test_link_on_the_first_row_of_a_wrapped_table_cell_is_clickable(cx: &mut TestAppContext) {
-        let (rendered, cx) = open_table_window(WRAPPING_ROW_TABLE, px(400.), cx);
-        let summary = line_with_text(&rendered, "Unwrap").layout.bounds();
-        let file = line_with_text(&rendered, "main.rs").layout.bounds();
-        assert!(
-            summary.top() < file.top(),
-            "the summary cell should wrap above its shorter neighbor"
-        );
-
-        cx.simulate_click(
-            point(summary.left() + px(4.), summary.top() + px(4.)),
-            Modifiers::default(),
-        );
         assert_eq!(
-            cx.opened_url(),
-            Some("https://example.com/unwrap".to_string())
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(expected.to_string())
         );
+
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
     }
 
-    #[gpui::test]
-    fn test_table_cell_padding_maps_to_its_own_cell(cx: &mut TestAppContext) {
-        let source = "| a | b |\n|---|---|\n| one | two |\n| three | four |\n";
-        let (rendered, _) = open_table_window(source, px(800.), cx);
-        let two_start = source.find("two").expect("cell text");
-        let four_start = source.find("four").expect("cell text");
-
-        let two = line_with_text(&rendered, "two").layout.bounds();
-        let above_two = point(two.left() + px(2.), two.top() - px(6.));
-        let index = match rendered.source_index_for_position(above_two) {
-            Ok(index) | Err(index) => index,
-        };
-        assert_eq!(index, two_start);
-
-        let four = line_with_text(&rendered, "four").layout.bounds();
-        let below_four = point(four.right() - px(2.), four.bottom() + px(6.));
-        let index = match rendered.source_index_for_position(below_four) {
-            Ok(index) | Err(index) => index,
-        };
-        assert_eq!(index, four_start + "four".len());
-    }
+    /// Every example in the CommonMark 0.31.2 spec (https://spec.commonmark.org/0.31.2/)
+    /// that renders a code block, paired with the text inside that block's `<code>` element,
+    /// which is what the copy button should put on the clipboard.
+    ///
+    /// Examples that render more than one code block list the expected text for each block,
+    /// in document order.
+    const COMMONMARK_CODE_BLOCK_EXAMPLES: &[(u32, &str, &[&str])] = &[
+        (1, "\tfoo\tbaz\t\tbim\n", &["foo\tbaz\t\tbim\n"]),
+        (2, "  \tfoo\tbaz\t\tbim\n", &["foo\tbaz\t\tbim\n"]),
+        (3, "    a\ta\n    ὐ\ta\n", &["a\ta\nὐ\ta\n"]),
+        (5, "- foo\n\n\t\tbar\n", &["  bar\n"]),
+        (6, ">\t\tfoo\n", &["  foo\n"]),
+        (7, "-\t\tfoo\n", &["  foo\n"]),
+        (8, "    foo\n\tbar\n", &["foo\nbar\n"]),
+        (18, "    \\[\\]\n", &["\\[\\]\n"]),
+        (19, "~~~\n\\[\\]\n~~~\n", &["\\[\\]\n"]),
+        (24, "``` foo\\+bar\nfoo\n```\n", &["foo\n"]),
+        (34, "``` f&ouml;&ouml;\nfoo\n```\n", &["foo\n"]),
+        (36, "    f&ouml;f&ouml;\n", &["f&ouml;f&ouml;\n"]),
+        (48, "    ***\n", &["***\n"]),
+        (69, "    # foo\n", &["# foo\n"]),
+        (
+            85,
+            "    Foo\n    ---\n\n    Foo\n---\n",
+            &["Foo\n---\n\nFoo\n"],
+        ),
+        (100, "    foo\n---\n", &["foo\n"]),
+        (
+            107,
+            "    a simple\n      indented code block\n",
+            &["a simple\n  indented code block\n"],
+        ),
+        (
+            110,
+            "    <a/>\n    *hi*\n\n    - one\n",
+            &["<a/>\n*hi*\n\n- one\n"],
+        ),
+        (
+            111,
+            "    chunk1\n\n    chunk2\n  \n \n \n    chunk3\n",
+            &["chunk1\n\nchunk2\n\n\n\nchunk3\n"],
+        ),
+        (
+            112,
+            "    chunk1\n      \n      chunk2\n",
+            &["chunk1\n  \n  chunk2\n"],
+        ),
+        (114, "    foo\nbar\n", &["foo\n"]),
+        (
+            115,
+            "# Heading\n    foo\nHeading\n------\n    foo\n----\n",
+            &["foo\n", "foo\n"],
+        ),
+        (116, "        foo\n    bar\n", &["    foo\nbar\n"]),
+        (117, "\n    \n    foo\n    \n\n", &["foo\n"]),
+        (118, "    foo  \n", &["foo  \n"]),
+        (119, "```\n<\n >\n```\n", &["<\n >\n"]),
+        (120, "~~~\n<\n >\n~~~\n", &["<\n >\n"]),
+        (122, "```\naaa\n~~~\n```\n", &["aaa\n~~~\n"]),
+        (123, "~~~\naaa\n```\n~~~\n", &["aaa\n```\n"]),
+        (124, "````\naaa\n```\n``````\n", &["aaa\n```\n"]),
+        (125, "~~~~\naaa\n~~~\n~~~~\n", &["aaa\n~~~\n"]),
+        (126, "```\n", &[""]),
+        (127, "`````\n\n```\naaa\n", &["\n```\naaa\n"]),
+        (128, "> ```\n> aaa\n\nbbb\n", &["aaa\n"]),
+        (129, "```\n\n  \n```\n", &["\n  \n"]),
+        (130, "```\n```\n", &[""]),
+        (131, " ```\n aaa\naaa\n```\n", &["aaa\naaa\n"]),
+        (132, "  ```\naaa\n  aaa\naaa\n  ```\n", &["aaa\naaa\naaa\n"]),
+        (
+            133,
+            "   ```\n   aaa\n    aaa\n  aaa\n   ```\n",
+            &["aaa\n aaa\naaa\n"],
+        ),
+        (134, "    ```\n    aaa\n    ```\n", &["```\naaa\n```\n"]),
+        (135, "```\naaa\n  ```\n", &["aaa\n"]),
+        (136, "   ```\naaa\n  ```\n", &["aaa\n"]),
+        (137, "```\naaa\n    ```\n", &["aaa\n    ```\n"]),
+        (139, "~~~~~~\naaa\n~~~ ~~\n", &["aaa\n~~~ ~~\n"]),
+        (140, "foo\n```\nbar\n```\nbaz\n", &["bar\n"]),
+        (141, "foo\n---\n~~~\nbar\n~~~\n# baz\n", &["bar\n"]),
+        (
+            142,
+            "```ruby\ndef foo(x)\n  return 3\nend\n```\n",
+            &["def foo(x)\n  return 3\nend\n"],
+        ),
+        (
+            143,
+            "~~~~    ruby startline=3 $%@#$\ndef foo(x)\n  return 3\nend\n~~~~~~~\n",
+            &["def foo(x)\n  return 3\nend\n"],
+        ),
+        (144, "````;\n````\n", &[""]),
+        (146, "~~~ aa ``` ~~~\nfoo\n~~~\n", &["foo\n"]),
+        (147, "```\n``` aaa\n```\n", &["``` aaa\n"]),
+        (
+            183,
+            "  <!-- foo -->\n\n    <!-- foo -->\n",
+            &["<!-- foo -->\n"],
+        ),
+        (184, "  <div>\n\n    <div>\n", &["<div>\n"]),
+        (
+            191,
+            "<table>\n\n  <tr>\n\n    <td>\n      Hi\n    </td>\n\n  </tr>\n\n</table>\n",
+            &["<td>\n  Hi\n</td>\n"],
+        ),
+        (
+            211,
+            "    [foo]: /url \"title\"\n\n[foo]\n",
+            &["[foo]: /url \"title\"\n"],
+        ),
+        (212, "```\n[foo]: /url\n```\n\n[foo]\n", &["[foo]: /url\n"]),
+        (225, "    aaa\nbbb\n", &["aaa\n"]),
+        (
+            231,
+            "    > # Foo\n    > bar\n    > baz\n",
+            &["> # Foo\n> bar\n> baz\n"],
+        ),
+        (236, ">     foo\n    bar\n", &["foo\n", "bar\n"]),
+        (237, "> ```\nfoo\n```\n", &["", ""]),
+        (252, ">     code\n\n>    not code\n", &["code\n"]),
+        (
+            253,
+            "A paragraph\nwith two lines.\n\n    indented code\n\n> A block quote.\n",
+            &["indented code\n"],
+        ),
+        (
+            254,
+            "1.  A paragraph\n    with two lines.\n\n        indented code\n\n    > A block quote.\n",
+            &["indented code\n"],
+        ),
+        (257, " -    one\n\n     two\n", &[" two\n"]),
+        (
+            263,
+            "1.  foo\n\n    ```\n    bar\n    ```\n\n    baz\n\n    > bam\n",
+            &["bar\n"],
+        ),
+        (
+            264,
+            "- Foo\n\n      bar\n\n\n      baz\n",
+            &["bar\n\n\nbaz\n"],
+        ),
+        (270, "- foo\n\n      bar\n", &["bar\n"]),
+        (271, "  10.  foo\n\n           bar\n", &["bar\n"]),
+        (
+            272,
+            "    indented code\n\nparagraph\n\n    more code\n",
+            &["indented code\n", "more code\n"],
+        ),
+        (
+            273,
+            "1.     indented code\n\n   paragraph\n\n       more code\n",
+            &["indented code\n", "more code\n"],
+        ),
+        (
+            274,
+            "1.      indented code\n\n   paragraph\n\n       more code\n",
+            &[" indented code\n", "more code\n"],
+        ),
+        (
+            278,
+            "-\n  foo\n-\n  ```\n  bar\n  ```\n-\n      baz\n",
+            &["bar\n", "baz\n"],
+        ),
+        (
+            286,
+            " 1.  A paragraph\n     with two lines.\n\n         indented code\n\n     > A block quote.\n",
+            &["indented code\n"],
+        ),
+        (
+            287,
+            "  1.  A paragraph\n      with two lines.\n\n          indented code\n\n      > A block quote.\n",
+            &["indented code\n"],
+        ),
+        (
+            288,
+            "   1.  A paragraph\n       with two lines.\n\n           indented code\n\n       > A block quote.\n",
+            &["indented code\n"],
+        ),
+        (
+            289,
+            "    1.  A paragraph\n        with two lines.\n\n            indented code\n\n        > A block quote.\n",
+            &[
+                "1.  A paragraph\n    with two lines.\n\n        indented code\n\n    > A block quote.\n",
+            ],
+        ),
+        (
+            290,
+            "  1.  A paragraph\nwith two lines.\n\n          indented code\n\n      > A block quote.\n",
+            &["indented code\n"],
+        ),
+        (
+            309,
+            "-   foo\n\n    notcode\n\n-   foo\n\n<!-- -->\n\n    code\n",
+            &["code\n"],
+        ),
+        (313, "1. a\n\n  2. b\n\n    3. c\n", &["3. c\n"]),
+        (318, "- a\n- ```\n  b\n\n\n  ```\n- c\n", &["b\n\n\n"]),
+        (321, "- a\n  > b\n  ```\n  c\n  ```\n- d\n", &["c\n"]),
+        (324, "1. ```\n   foo\n   ```\n\n   bar\n", &["foo\n"]),
+    ];
 }

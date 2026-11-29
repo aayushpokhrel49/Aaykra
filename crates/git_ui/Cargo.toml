@@ -11,16 +11,19 @@ workspace = true
 [lib]
 name = "git_ui"
 path = "src/git_ui.rs"
+doctest = false
 
 [features]
 test-support = ["multi_buffer/test-support", "remote_connection/test-support"]
+call = ["dep:call"]
 
 [dependencies]
-agent_chat.workspace = true
+agent_settings.workspace = true
 anyhow.workspace = true
 askpass.workspace = true
 async-channel.workspace = true
 buffer_diff.workspace = true
+call = { workspace = true, optional = true }
 client.workspace = true
 collections.workspace = true
 component.workspace = true
@@ -33,17 +36,17 @@ fuzzy.workspace = true
 fuzzy_nucleo.workspace = true
 git.workspace = true
 gpui.workspace = true
-i18n.workspace = true
 itertools.workspace = true
 language.workspace = true
+language_model.workspace = true
 log.workspace = true
 markdown.workspace = true
 menu.workspace = true
 multi_buffer.workspace = true
 notifications.workspace = true
-panel.workspace = true
 picker.workspace = true
 project.workspace = true
+prompt_store.workspace = true
 rand.workspace = true
 release_channel.workspace = true
 remote_connection.workspace = true
@@ -55,6 +58,7 @@ smallvec.workspace = true
 strum.workspace = true
 sysinfo.workspace = true
 task.workspace = true
+telemetry.workspace = true
 terminal.workspace = true
 theme.workspace = true
 theme_settings.workspace = true
@@ -63,11 +67,12 @@ time_format.workspace = true
 tracing.workspace = true
 ui.workspace = true
 ui_input.workspace = true
+unicode-width.workspace = true
 util.workspace = true
 watch.workspace = true
 workspace.workspace = true
 git_ui_core.workspace = true
-aaykra_actions.workspace = true
+zed_actions.workspace = true
 ztracing.workspace = true
 
 [dev-dependencies]

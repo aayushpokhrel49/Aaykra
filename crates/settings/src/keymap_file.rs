@@ -6,7 +6,6 @@ use gpui::{
     KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex, KeybindingKeystroke, Keystroke,
     NoAction, SharedString, Unbind, generate_list_of_all_registered_actions, register_action,
 };
-use i18n::t;
 use schemars::{JsonSchema, json_schema};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,10 +18,7 @@ use util::{
     schemars::AllowTrailingCommas,
 };
 
-use crate::{
-    SettingsAssets,
-    settings_store::{localize_schema_descriptions, localized_action_documentation},
-};
+use crate::SettingsAssets;
 use settings_content::{ActionName, ActionWithArguments};
 use settings_json::{
     append_top_level_array_value_in_json_text, parse_json_with_comments,
@@ -293,13 +289,7 @@ impl KeymapFile {
                         // the error occurred in.
                         errors.push((
                             context.clone(),
-                            format!(
-                                " {}",
-                                t!(
-                                    "Parse error in section `context` field: {error}",
-                                    error = err
-                                )
-                            ),
+                            format!(" Parse error in section `context` field: {}", err),
                         ));
                         continue;
                     }
@@ -311,11 +301,8 @@ impl KeymapFile {
             if !unrecognized_fields.is_empty() {
                 write!(
                     section_errors,
-                    "\n\n - {}",
-                    t!(
-                        "Unrecognized fields: {fields}",
-                        fields = MarkdownInlineCode(&format!("{:?}", unrecognized_fields.keys()))
-                    )
+                    "\n\n - Unrecognized fields: {}",
+                    MarkdownInlineCode(&format!("{:?}", unrecognized_fields.keys()))
                 )
                 .unwrap();
             }
@@ -343,12 +330,8 @@ impl KeymapFile {
                             }
                             write!(
                                 section_errors,
-                                "\n\n- {}",
-                                t!(
-                                    "In unbind {keystrokes}, {error}",
-                                    keystrokes = MarkdownInlineCode(&format!("\"{}\"", keystrokes)),
-                                    error = indented_err
-                                )
+                                "\n\n- In unbind {}, {indented_err}",
+                                MarkdownInlineCode(&format!("\"{}\"", keystrokes))
                             )
                             .unwrap();
                         }
@@ -379,12 +362,8 @@ impl KeymapFile {
                             }
                             write!(
                                 section_errors,
-                                "\n\n- {}",
-                                t!(
-                                    "In binding {keystrokes}, {error}",
-                                    keystrokes = MarkdownInlineCode(&format!("\"{}\"", keystrokes)),
-                                    error = indented_err
-                                )
+                                "\n\n- In binding {}, {indented_err}",
+                                MarkdownInlineCode(&format!("\"{}\"", keystrokes))
                             )
                             .unwrap();
                         }
@@ -400,19 +379,19 @@ impl KeymapFile {
         if errors.is_empty() {
             KeymapFileLoadResult::Success { key_bindings }
         } else {
-            let mut error_message = t!("Errors in user keymap file.").to_string();
+            let mut error_message = "Errors in user keymap file.".to_owned();
 
             for (context, section_errors) in errors {
-                error_message.push('\n');
                 if context.is_empty() {
-                    error_message.push_str(&t!("In section without context predicate:"));
+                    let _ = write!(error_message, "\nIn section without context predicate:");
                 } else {
-                    error_message.push_str(&t!(
-                        "In section with {context}:",
-                        context = MarkdownInlineCode(&format!("context = \"{}\"", context))
-                    ));
+                    let _ = write!(
+                        error_message,
+                        "\nIn section with {}:",
+                        MarkdownInlineCode(&format!("context = \"{}\"", context))
+                    );
                 }
-                error_message.push_str(&section_errors);
+                let _ = write!(error_message, "{section_errors}");
             }
 
             KeymapFileLoadResult::SomeFailedToLoad {
@@ -447,7 +426,7 @@ impl KeymapFile {
             context,
             use_key_equivalents,
             action_input_string.map(SharedString::from),
-            cx.keyboard_mapper().as_ref(),
+            cx,
         ) {
             Ok(key_binding) => key_binding,
             Err(InvalidKeystrokeError { keystroke }) => {
@@ -501,7 +480,7 @@ impl KeymapFile {
             key_binding.predicate(),
             use_key_equivalents,
             key_binding.action_input(),
-            cx.keyboard_mapper().as_ref(),
+            cx,
         )
         .map_err(|InvalidKeystrokeError { keystroke }| {
             format!(
@@ -699,12 +678,6 @@ impl KeymapFile {
         deprecations: &HashMap<&'a str, &'a str>,
         deprecation_messages: &HashMap<&'a str, &'a str>,
     ) -> serde_json::Value {
-        let localized_documentation = localized_action_documentation(action_documentation);
-        let action_documentation = &localized_documentation
-            .iter()
-            .map(|(name, description)| (*name, description.as_str()))
-            .collect::<HashMap<_, _>>();
-
         fn add_deprecation(schema: &mut schemars::Schema, message: String) {
             schema.insert(
                 // deprecationMessage is not part of the JSON Schema spec, but
@@ -715,10 +688,7 @@ impl KeymapFile {
         }
 
         fn add_deprecation_preferred_name(schema: &mut schemars::Schema, new_name: &str) {
-            add_deprecation(
-                schema,
-                t!("Deprecated, use {new_name}", new_name = new_name).to_string(),
-            );
+            add_deprecation(schema, format!("Deprecated, use {new_name}"));
         }
 
         fn add_description(schema: &mut schemars::Schema, description: &str) {
@@ -741,8 +711,8 @@ impl KeymapFile {
             "type": "string",
             "const": ""
         });
-        let no_action_message = t!("No action named this.");
-        add_description(&mut empty_action_name, &no_action_message);
+        let no_action_message = "No action named this.";
+        add_description(&mut empty_action_name, no_action_message);
         add_deprecation(&mut empty_action_name, no_action_message.to_string());
         let empty_action_name_with_input = json_schema!({
             "type": "array",
@@ -847,7 +817,7 @@ impl KeymapFile {
             });
             add_deprecation(
                 &mut actions_with_empty_input,
-                t!("This action does not take input - just the action name string should be used.")
+                "This action does not take input - just the action name string should be used."
                     .to_string(),
             );
             action_with_arguments_alternatives.push(actions_with_empty_input);
@@ -867,7 +837,7 @@ impl KeymapFile {
             });
             add_deprecation(
                 &mut actions_with_empty_input,
-                t!("This action does not take input - just the action name string should be used.")
+                "This action does not take input - just the action name string should be used."
                     .to_string(),
             );
             unbind_target_action_alternatives.push(actions_with_empty_input);
@@ -897,9 +867,7 @@ impl KeymapFile {
             }),
         );
 
-        let mut schema = generator.root_schema_for::<KeymapFile>().to_value();
-        localize_schema_descriptions(&mut schema);
-        schema
+        generator.root_schema_for::<KeymapFile>().to_value()
     }
 
     pub fn sections(&self) -> impl DoubleEndedIterator<Item = &KeymapSection> {
@@ -926,6 +894,7 @@ impl KeymapFile {
         tab_size: usize,
         keyboard_mapper: &dyn gpui::PlatformKeyboardMapper,
         deprecated_aliases: &HashMap<&'static str, &'static str>,
+        os: gpui::OperatingSystem,
     ) -> Result<String> {
         // When replacing or removing a non-user binding, we may need to write an unbind entry
         // to suppress the original default binding.
@@ -938,7 +907,7 @@ impl KeymapFile {
                 source,
                 target,
             } if *target_source != KeybindSource::User => {
-                if target.keystrokes_unparsed() != source.keystrokes_unparsed() {
+                if target.keystrokes_unparsed(os) != source.keystrokes_unparsed(os) {
                     suppression_unbind = Some(target.clone());
                 }
                 operation = KeybindUpdateOperation::Add {
@@ -976,6 +945,7 @@ impl KeymapFile {
                     &target_action_value,
                     keyboard_mapper,
                     deprecated_aliases,
+                    os,
                 ) else {
                     anyhow::bail!("Failed to find keybinding to remove");
                 };
@@ -1016,6 +986,7 @@ impl KeymapFile {
                 &target_action_value,
                 keyboard_mapper,
                 deprecated_aliases,
+                os,
             ) {
                 if target.context == source.context {
                     // if we are only changing the keybinding (common case)
@@ -1028,7 +999,7 @@ impl KeymapFile {
                             binding_location.keystrokes_str,
                         ],
                         Some(&source_action_value),
-                        Some(&source.keystrokes_unparsed()),
+                        Some(&source.keystrokes_unparsed(os)),
                         binding_location.index,
                         tab_size,
                     );
@@ -1047,7 +1018,7 @@ impl KeymapFile {
                             binding_location.keystrokes_str,
                         ],
                         Some(&source_action_value),
-                        Some(&source.keystrokes_unparsed()),
+                        Some(&source.keystrokes_unparsed(os)),
                         binding_location.index,
                         tab_size,
                     );
@@ -1113,7 +1084,7 @@ impl KeymapFile {
             let use_key_equivalents = from.and_then(|from| {
                 let action_value = from.action_value().context("Failed to serialize action value. `use_key_equivalents` on new keybinding may be incorrect.").log_err()?;
                 let binding_location =
-                    find_binding(&keymap, &from, &action_value, keyboard_mapper, deprecated_aliases)?;
+                    find_binding(&keymap, &from, &action_value, keyboard_mapper, deprecated_aliases, os)?;
                 Some(keymap.0[binding_location.index].use_key_equivalents)
             }).unwrap_or(false);
             if use_key_equivalents {
@@ -1123,7 +1094,7 @@ impl KeymapFile {
             value.insert("bindings".to_string(), {
                 let mut bindings = serde_json::Map::new();
                 let action = keybinding.action_value()?;
-                bindings.insert(keybinding.keystrokes_unparsed(), action);
+                bindings.insert(keybinding.keystrokes_unparsed(os), action);
                 bindings.into()
             });
 
@@ -1143,7 +1114,7 @@ impl KeymapFile {
             value.insert("unbind".to_string(), {
                 let mut unbind = serde_json::Map::new();
                 unbind.insert(
-                    suppression_unbind.keystrokes_unparsed(),
+                    suppression_unbind.keystrokes_unparsed(os),
                     suppression_unbind.action_value()?,
                 );
                 unbind.into()
@@ -1164,6 +1135,7 @@ impl KeymapFile {
             target_action_value: &Value,
             keyboard_mapper: &dyn gpui::PlatformKeyboardMapper,
             deprecated_aliases: &HashMap<&'static str, &'static str>,
+            os: gpui::OperatingSystem,
         ) -> Option<BindingLocation<'b>> {
             let target_context_parsed =
                 KeyBindingContextPredicate::parse(target.context.unwrap_or("")).ok();
@@ -1182,6 +1154,7 @@ impl KeymapFile {
                     target_action_value,
                     keyboard_mapper,
                     deprecated_aliases,
+                    os,
                     |action| &action.0,
                 ) {
                     return Some(binding_location);
@@ -1195,6 +1168,7 @@ impl KeymapFile {
                     target_action_value,
                     keyboard_mapper,
                     deprecated_aliases,
+                    os,
                     |action| &action.0,
                 ) {
                     return Some(binding_location);
@@ -1211,6 +1185,7 @@ impl KeymapFile {
             target_action_value: &Value,
             keyboard_mapper: &dyn gpui::PlatformKeyboardMapper,
             deprecated_aliases: &HashMap<&'static str, &'static str>,
+            os: gpui::OperatingSystem,
             action_value: impl Fn(&T) -> &Value,
         ) -> Option<BindingLocation<'b>> {
             let entries = entries?;
@@ -1218,7 +1193,7 @@ impl KeymapFile {
                 let Ok(keystrokes) = keystrokes_str
                     .split_whitespace()
                     .map(|source| {
-                        let keystroke = Keystroke::parse(source)?;
+                        let keystroke = Keystroke::parse_with_os(source, os)?;
                         Ok(KeybindingKeystroke::new_with_mapper(
                             keystroke,
                             false,
@@ -1338,6 +1313,48 @@ pub enum KeybindUpdateOperation<'a> {
     },
 }
 
+impl KeybindUpdateOperation<'_> {
+    pub fn generate_telemetry(
+        &self,
+        os: gpui::OperatingSystem,
+    ) -> (
+        // The keybind that is created
+        String,
+        // The keybinding that was removed
+        String,
+        // The source of the keybinding
+        String,
+    ) {
+        let (new_binding, removed_binding, source) = match &self {
+            KeybindUpdateOperation::Replace {
+                source,
+                target,
+                target_keybind_source,
+            } => (Some(source), Some(target), Some(*target_keybind_source)),
+            KeybindUpdateOperation::Add { source, .. } => (Some(source), None, None),
+            KeybindUpdateOperation::Remove {
+                target,
+                target_keybind_source,
+            } => (None, Some(target), Some(*target_keybind_source)),
+        };
+
+        let new_binding = new_binding
+            .map(|binding| binding.telemetry_string(os))
+            .unwrap_or("null".to_owned());
+        let removed_binding = removed_binding
+            .map(|binding| binding.telemetry_string(os))
+            .unwrap_or("null".to_owned());
+
+        let source = source
+            .as_ref()
+            .map(KeybindSource::name)
+            .map(ToOwned::to_owned)
+            .unwrap_or("null".to_owned());
+
+        (new_binding, removed_binding, source)
+    }
+}
+
 impl<'a> KeybindUpdateOperation<'a> {
     pub fn add(source: KeybindUpdateTarget<'a>) -> Self {
         Self::Add { source, from: None }
@@ -1369,23 +1386,34 @@ impl<'a> KeybindUpdateTarget<'a> {
         Ok(value)
     }
 
-    fn keystrokes_unparsed(&self) -> String {
+    fn keystrokes_unparsed(&self, os: gpui::OperatingSystem) -> String {
         let mut keystrokes = String::with_capacity(self.keystrokes.len() * 8);
         for keystroke in self.keystrokes {
-            // The reason use `keystroke.unparse()` instead of `keystroke.inner.unparse()`
+            // The reason use `keystroke.unparse(os)` instead of `keystroke.inner.unparse(os)`
             // here is that, we want the user to use `ctrl-shift-4` instead of `ctrl-$`
             // by default on Windows.
-            keystrokes.push_str(&keystroke.unparse());
+            keystrokes.push_str(&keystroke.unparse(os));
             keystrokes.push(' ');
         }
         keystrokes.pop();
         keystrokes
+    }
+
+    fn telemetry_string(&self, os: gpui::OperatingSystem) -> String {
+        format!(
+            "action_name: {}, context: {}, action_arguments: {}, keystrokes: {}",
+            self.action_name,
+            self.context.unwrap_or("global"),
+            self.action_arguments.unwrap_or("none"),
+            self.keystrokes_unparsed(os)
+        )
     }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum KeybindSource {
     User,
+    Vim,
     Base,
     #[default]
     Default,
@@ -1395,6 +1423,7 @@ pub enum KeybindSource {
 impl KeybindSource {
     const BASE: KeyBindingMetaIndex = KeyBindingMetaIndex(KeybindSource::Base as u32);
     const DEFAULT: KeyBindingMetaIndex = KeyBindingMetaIndex(KeybindSource::Default as u32);
+    const VIM: KeyBindingMetaIndex = KeyBindingMetaIndex(KeybindSource::Vim as u32);
     const USER: KeyBindingMetaIndex = KeyBindingMetaIndex(KeybindSource::User as u32);
 
     pub fn name(&self) -> &'static str {
@@ -1402,6 +1431,7 @@ impl KeybindSource {
             KeybindSource::User => "User",
             KeybindSource::Default => "Default",
             KeybindSource::Base => "Base",
+            KeybindSource::Vim => "Vim",
             KeybindSource::Unknown => "Unknown",
         }
     }
@@ -1411,6 +1441,7 @@ impl KeybindSource {
             KeybindSource::User => Self::USER,
             KeybindSource::Default => Self::DEFAULT,
             KeybindSource::Base => Self::BASE,
+            KeybindSource::Vim => Self::VIM,
             KeybindSource::Unknown => KeyBindingMetaIndex(*self as u32),
         }
     }
@@ -1420,6 +1451,7 @@ impl KeybindSource {
             Self::USER => KeybindSource::User,
             Self::BASE => KeybindSource::Base,
             Self::DEFAULT => KeybindSource::Default,
+            Self::VIM => KeybindSource::Vim,
             _ => KeybindSource::Unknown,
         }
     }
@@ -1461,7 +1493,7 @@ impl ActionSequence {
                             Ok((action, _)) => Ok(action),
                             Err(err) => {
                                 return Err(ActionBuildError::BuildError {
-                                    name: Self::name_for_type().to_string(),
+                                    name: Self::name_for_type().into(),
                                     error: anyhow::anyhow!(
                                         "error at sequence index {index}: {err}"
                                     ),
@@ -1478,7 +1510,7 @@ impl ActionSequence {
 
     fn expected_array_error() -> ActionBuildError {
         ActionBuildError::BuildError {
-            name: Self::name_for_type().to_string(),
+            name: Self::name_for_type().into(),
             error: anyhow::anyhow!("expected array of actions"),
         }
     }
@@ -1702,7 +1734,7 @@ mod tests {
                 [
                     {
                         "unbind": {
-                            "ctrl-a": ["aaykra::Unbind", "test_keymap_file::StringAction"]
+                            "ctrl-a": ["zed::Unbind", "test_keymap_file::StringAction"]
                         }
                     }
                 ]
@@ -1717,7 +1749,7 @@ mod tests {
                 assert!(
                     error_message
                         .0
-                        .contains("can't use `\"aaykra::Unbind\"` as an unbind target.")
+                        .contains("can't use `\"zed::Unbind\"` as an unbind target.")
                 );
             }
             other => panic!("expected SomeFailedToLoad, got {other:?}"),
@@ -1787,13 +1819,14 @@ mod tests {
             4,
             &gpui::DummyKeyboardMapper,
             &deprecated_aliases,
+            gpui::OperatingSystem::Mac,
         )
         .expect("Update succeeded");
         pretty_assertions::assert_eq!(expected.to_string(), result);
     }
 
     #[track_caller]
-    fn parse_keystrokes(keystrokes: &str) -> Vec<KeybindingKeystroke> {
+    fn parse_keystrokes(keystrokes: &'static str) -> Vec<KeybindingKeystroke> {
         keystrokes
             .split(' ')
             .map(|s| {
@@ -1814,14 +1847,14 @@ mod tests {
             "[]",
             KeybindUpdateOperation::add(KeybindUpdateTarget {
                 keystrokes: &parse_keystrokes("ctrl-a"),
-                action_name: "aaykra::SomeAction",
+                action_name: "zed::SomeAction",
                 context: None,
                 action_arguments: None,
             }),
             r#"[
                 {
                     "bindings": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 }
             ]"#
@@ -1832,14 +1865,14 @@ mod tests {
             "[]",
             KeybindUpdateOperation::add(KeybindUpdateTarget {
                 keystrokes: &parse_keystrokes("\\ a"),
-                action_name: "aaykra::SomeAction",
+                action_name: "zed::SomeAction",
                 context: None,
                 action_arguments: None,
             }),
             r#"[
                 {
                     "bindings": {
-                        "\\ a": "aaykra::SomeAction"
+                        "\\ a": "zed::SomeAction"
                     }
                 }
             ]"#
@@ -1850,14 +1883,14 @@ mod tests {
             "[]",
             KeybindUpdateOperation::add(KeybindUpdateTarget {
                 keystrokes: &parse_keystrokes("ctrl-a"),
-                action_name: "aaykra::SomeAction",
+                action_name: "zed::SomeAction",
                 context: None,
                 action_arguments: Some(""),
             }),
             r#"[
                 {
                     "bindings": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 }
             ]"#
@@ -1868,26 +1901,26 @@ mod tests {
             r#"[
                 {
                     "bindings": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 }
             ]"#
             .unindent(),
             KeybindUpdateOperation::add(KeybindUpdateTarget {
                 keystrokes: &parse_keystrokes("ctrl-b"),
-                action_name: "aaykra::SomeOtherAction",
+                action_name: "zed::SomeOtherAction",
                 context: None,
                 action_arguments: None,
             }),
             r#"[
                 {
                     "bindings": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 },
                 {
                     "bindings": {
-                        "ctrl-b": "aaykra::SomeOtherAction"
+                        "ctrl-b": "zed::SomeOtherAction"
                     }
                 }
             ]"#
@@ -1898,27 +1931,27 @@ mod tests {
             r#"[
                 {
                     "bindings": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 }
             ]"#
             .unindent(),
             KeybindUpdateOperation::add(KeybindUpdateTarget {
                 keystrokes: &parse_keystrokes("ctrl-b"),
-                action_name: "aaykra::SomeOtherAction",
+                action_name: "zed::SomeOtherAction",
                 context: None,
                 action_arguments: Some(r#"{"foo": "bar"}"#),
             }),
             r#"[
                 {
                     "bindings": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 },
                 {
                     "bindings": {
                         "ctrl-b": [
-                            "aaykra::SomeOtherAction",
+                            "zed::SomeOtherAction",
                             {
                                 "foo": "bar"
                             }
@@ -1933,28 +1966,28 @@ mod tests {
             r#"[
                 {
                     "bindings": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 }
             ]"#
             .unindent(),
             KeybindUpdateOperation::add(KeybindUpdateTarget {
                 keystrokes: &parse_keystrokes("ctrl-b"),
-                action_name: "aaykra::SomeOtherAction",
+                action_name: "zed::SomeOtherAction",
                 context: Some("Zed > Editor && some_condition = true"),
                 action_arguments: Some(r#"{"foo": "bar"}"#),
             }),
             r#"[
                 {
                     "bindings": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 },
                 {
                     "context": "Zed > Editor && some_condition = true",
                     "bindings": {
                         "ctrl-b": [
-                            "aaykra::SomeOtherAction",
+                            "zed::SomeOtherAction",
                             {
                                 "foo": "bar"
                             }
@@ -1969,7 +2002,7 @@ mod tests {
             r#"[
                 {
                     "bindings": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 }
             ]"#
@@ -1977,13 +2010,13 @@ mod tests {
             KeybindUpdateOperation::Replace {
                 target: KeybindUpdateTarget {
                     keystrokes: &parse_keystrokes("ctrl-a"),
-                    action_name: "aaykra::SomeAction",
+                    action_name: "zed::SomeAction",
                     context: None,
                     action_arguments: None,
                 },
                 source: KeybindUpdateTarget {
                     keystrokes: &parse_keystrokes("ctrl-b"),
-                    action_name: "aaykra::SomeOtherAction",
+                    action_name: "zed::SomeOtherAction",
                     context: None,
                     action_arguments: Some(r#"{"foo": "bar"}"#),
                 },
@@ -1992,13 +2025,13 @@ mod tests {
             r#"[
                 {
                     "bindings": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 },
                 {
                     "bindings": {
                         "ctrl-b": [
-                            "aaykra::SomeOtherAction",
+                            "zed::SomeOtherAction",
                             {
                                 "foo": "bar"
                             }
@@ -2007,7 +2040,7 @@ mod tests {
                 },
                 {
                     "unbind": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 }
             ]"#
@@ -2020,7 +2053,7 @@ mod tests {
             r#"[
                 {
                     "bindings": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 }
             ]"#
@@ -2028,13 +2061,13 @@ mod tests {
             KeybindUpdateOperation::Replace {
                 target: KeybindUpdateTarget {
                     keystrokes: &parse_keystrokes("ctrl-a"),
-                    action_name: "aaykra::SomeAction",
+                    action_name: "zed::SomeAction",
                     context: None,
                     action_arguments: None,
                 },
                 source: KeybindUpdateTarget {
                     keystrokes: &parse_keystrokes("ctrl-a"),
-                    action_name: "aaykra::SomeOtherAction",
+                    action_name: "zed::SomeOtherAction",
                     context: None,
                     action_arguments: None,
                 },
@@ -2043,12 +2076,12 @@ mod tests {
             r#"[
                 {
                     "bindings": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 },
                 {
                     "bindings": {
-                        "ctrl-a": "aaykra::SomeOtherAction"
+                        "ctrl-a": "zed::SomeOtherAction"
                     }
                 }
             ]"#
@@ -2062,7 +2095,7 @@ mod tests {
                 {
                     "context": "SomeContext",
                     "bindings": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 }
             ]"#
@@ -2070,13 +2103,13 @@ mod tests {
             KeybindUpdateOperation::Replace {
                 target: KeybindUpdateTarget {
                     keystrokes: &parse_keystrokes("ctrl-a"),
-                    action_name: "aaykra::SomeAction",
+                    action_name: "zed::SomeAction",
                     context: Some("SomeContext"),
                     action_arguments: None,
                 },
                 source: KeybindUpdateTarget {
                     keystrokes: &parse_keystrokes("ctrl-b"),
-                    action_name: "aaykra::SomeOtherAction",
+                    action_name: "zed::SomeOtherAction",
                     context: Some("SomeContext"),
                     action_arguments: None,
                 },
@@ -2086,19 +2119,19 @@ mod tests {
                 {
                     "context": "SomeContext",
                     "bindings": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 },
                 {
                     "context": "SomeContext",
                     "bindings": {
-                        "ctrl-b": "aaykra::SomeOtherAction"
+                        "ctrl-b": "zed::SomeOtherAction"
                     }
                 },
                 {
                     "context": "SomeContext",
                     "unbind": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 }
             ]"#
@@ -2109,7 +2142,7 @@ mod tests {
             r#"[
                 {
                     "bindings": {
-                        "a": "aaykra::SomeAction"
+                        "a": "zed::SomeAction"
                     }
                 }
             ]"#
@@ -2117,13 +2150,13 @@ mod tests {
             KeybindUpdateOperation::Replace {
                 target: KeybindUpdateTarget {
                     keystrokes: &parse_keystrokes("a"),
-                    action_name: "aaykra::SomeAction",
+                    action_name: "zed::SomeAction",
                     context: None,
                     action_arguments: None,
                 },
                 source: KeybindUpdateTarget {
                     keystrokes: &parse_keystrokes("ctrl-b"),
-                    action_name: "aaykra::SomeOtherAction",
+                    action_name: "zed::SomeOtherAction",
                     context: None,
                     action_arguments: Some(r#"{"foo": "bar"}"#),
                 },
@@ -2133,7 +2166,7 @@ mod tests {
                 {
                     "bindings": {
                         "ctrl-b": [
-                            "aaykra::SomeOtherAction",
+                            "zed::SomeOtherAction",
                             {
                                 "foo": "bar"
                             }
@@ -2148,7 +2181,7 @@ mod tests {
             r#"[
                 {
                     "bindings": {
-                        "\\ a": "aaykra::SomeAction"
+                        "\\ a": "zed::SomeAction"
                     }
                 }
             ]"#
@@ -2156,13 +2189,13 @@ mod tests {
             KeybindUpdateOperation::Replace {
                 target: KeybindUpdateTarget {
                     keystrokes: &parse_keystrokes("\\ a"),
-                    action_name: "aaykra::SomeAction",
+                    action_name: "zed::SomeAction",
                     context: None,
                     action_arguments: None,
                 },
                 source: KeybindUpdateTarget {
                     keystrokes: &parse_keystrokes("\\ b"),
-                    action_name: "aaykra::SomeOtherAction",
+                    action_name: "zed::SomeOtherAction",
                     context: None,
                     action_arguments: Some(r#"{"foo": "bar"}"#),
                 },
@@ -2172,7 +2205,7 @@ mod tests {
                 {
                     "bindings": {
                         "\\ b": [
-                            "aaykra::SomeOtherAction",
+                            "zed::SomeOtherAction",
                             {
                                 "foo": "bar"
                             }
@@ -2187,7 +2220,7 @@ mod tests {
             r#"[
                 {
                     "bindings": {
-                        "\\ a": "aaykra::SomeAction"
+                        "\\ a": "zed::SomeAction"
                     }
                 }
             ]"#
@@ -2195,13 +2228,13 @@ mod tests {
             KeybindUpdateOperation::Replace {
                 target: KeybindUpdateTarget {
                     keystrokes: &parse_keystrokes("\\ a"),
-                    action_name: "aaykra::SomeAction",
+                    action_name: "zed::SomeAction",
                     context: None,
                     action_arguments: None,
                 },
                 source: KeybindUpdateTarget {
                     keystrokes: &parse_keystrokes("\\ a"),
-                    action_name: "aaykra::SomeAction",
+                    action_name: "zed::SomeAction",
                     context: None,
                     action_arguments: None,
                 },
@@ -2210,7 +2243,7 @@ mod tests {
             r#"[
                 {
                     "bindings": {
-                        "\\ a": "aaykra::SomeAction"
+                        "\\ a": "zed::SomeAction"
                     }
                 }
             ]"#
@@ -2221,7 +2254,7 @@ mod tests {
             r#"[
                 {
                     "bindings": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 }
             ]"#
@@ -2229,13 +2262,13 @@ mod tests {
             KeybindUpdateOperation::Replace {
                 target: KeybindUpdateTarget {
                     keystrokes: &parse_keystrokes("ctrl-a"),
-                    action_name: "aaykra::SomeNonexistentAction",
+                    action_name: "zed::SomeNonexistentAction",
                     context: None,
                     action_arguments: None,
                 },
                 source: KeybindUpdateTarget {
                     keystrokes: &parse_keystrokes("ctrl-b"),
-                    action_name: "aaykra::SomeOtherAction",
+                    action_name: "zed::SomeOtherAction",
                     context: None,
                     action_arguments: None,
                 },
@@ -2244,12 +2277,12 @@ mod tests {
             r#"[
                 {
                     "bindings": {
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                     }
                 },
                 {
                     "bindings": {
-                        "ctrl-b": "aaykra::SomeOtherAction"
+                        "ctrl-b": "zed::SomeOtherAction"
                     }
                 }
             ]"#
@@ -2261,7 +2294,7 @@ mod tests {
                 {
                     "bindings": {
                         // some comment
-                        "ctrl-a": "aaykra::SomeAction"
+                        "ctrl-a": "zed::SomeAction"
                         // some other comment
                     }
                 }
@@ -2270,13 +2303,13 @@ mod tests {
             KeybindUpdateOperation::Replace {
                 target: KeybindUpdateTarget {
                     keystrokes: &parse_keystrokes("ctrl-a"),
-                    action_name: "aaykra::SomeAction",
+                    action_name: "zed::SomeAction",
                     context: None,
                     action_arguments: None,
                 },
                 source: KeybindUpdateTarget {
                     keystrokes: &parse_keystrokes("ctrl-b"),
-                    action_name: "aaykra::SomeOtherAction",
+                    action_name: "zed::SomeOtherAction",
                     context: None,
                     action_arguments: Some(r#"{"foo": "bar"}"#),
                 },
@@ -2287,7 +2320,7 @@ mod tests {
                     "bindings": {
                         // some comment
                         "ctrl-b": [
-                            "aaykra::SomeOtherAction",
+                            "zed::SomeOtherAction",
                             {
                                 "foo": "bar"
                             }

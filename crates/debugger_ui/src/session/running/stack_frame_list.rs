@@ -10,11 +10,7 @@ use gpui::{
     Action, AnyElement, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, ListState,
     Subscription, Task, TaskExt, WeakEntity, list,
 };
-use i18n::{n, t};
-use util::{
-    debug_panic,
-    paths::{PathStyle, is_absolute},
-};
+use util::{debug_panic, paths::PathStyle};
 
 use crate::ToggleUserFrames;
 use language::PointUtf16;
@@ -279,6 +275,10 @@ impl StackFrameList {
             }
         };
 
+        // Clear the error on a successful fetch so a transient failure (e.g.
+        // Delve's "unknown goroutine" at boot) doesn't leave a sticky banner.
+        self.error = None;
+
         let worktree_prefixes: Vec<_> = self
             .workspace
             .read_with(cx, |workspace, cx| {
@@ -525,7 +525,8 @@ impl StackFrameList {
                 .filter(|path| {
                     // Since we do not know if we are debugging on the host or (a remote/WSL) target,
                     // we need to check if either the path is absolute as Posix or Windows.
-                    is_absolute(path, PathStyle::Unix) || is_absolute(path, PathStyle::Windows)
+                    let path = Path::new(path);
+                    PathStyle::Unix.is_absolute(path) || PathStyle::Windows.is_absolute(path)
                 })
                 .map(|path| Arc::<Path>::from(Path::new(path)))
         })
@@ -659,7 +660,7 @@ impl StackFrameList {
                                     }
                                 }))
                                 .tooltip(move |window, cx| {
-                                    Tooltip::text(t!("Restart Stack Frame"))(window, cx)
+                                    Tooltip::text("Restart Stack Frame")(window, cx)
                                 }),
                             ),
                     )
@@ -723,20 +724,15 @@ impl StackFrameList {
                     .text_ui_sm(cx)
                     .truncate()
                     .text_color(cx.theme().colors().text_muted)
-                    .child(
-                        match first_stack_frame
+                    .child(format!(
+                        "Show {} more{}",
+                        stack_frames.len(),
+                        first_stack_frame
                             .source
                             .as_ref()
                             .and_then(|source| source.origin.as_ref())
-                        {
-                            Some(origin) => t!(
-                                "Show {count} more: {origin}",
-                                count = stack_frames.len(),
-                                origin = origin
-                            ),
-                            None => t!("Show {count} more", count = stack_frames.len()),
-                        },
-                    ),
+                            .map_or(String::new(), |origin| format!(": {}", origin))
+                    )),
             )
             .into_any()
     }
@@ -912,8 +908,8 @@ impl StackFrameList {
 
     pub(crate) fn render_control_strip(&self) -> AnyElement {
         let tooltip_title = match self.list_filter {
-            StackFrameFilter::All => n!("Show stack frames from your project"),
-            StackFrameFilter::OnlyUserFrames => n!("Show all stack frames"),
+            StackFrameFilter::All => "Show stack frames from your project",
+            StackFrameFilter::OnlyUserFrames => "Show all stack frames",
         };
 
         h_flex()
@@ -923,7 +919,7 @@ impl StackFrameList {
                     IconName::Filter,
                 )
                 .tooltip(move |_window, cx| {
-                    Tooltip::for_action(i18n::translate(tooltip_title), &ToggleUserFrames, cx)
+                    Tooltip::for_action(tooltip_title, &ToggleUserFrames, cx)
                 })
                 .toggle_state(self.list_filter == StackFrameFilter::OnlyUserFrames)
                 .icon_size(IconSize::Small)

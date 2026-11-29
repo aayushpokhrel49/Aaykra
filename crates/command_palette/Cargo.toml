@@ -22,7 +22,6 @@ command_palette_hooks.workspace = true
 db.workspace = true
 fuzzy_nucleo.workspace = true
 gpui.workspace = true
-i18n.workspace = true
 menu.workspace = true
 log.workspace = true
 picker.workspace = true
@@ -33,8 +32,9 @@ theme.workspace = true
 time.workspace = true
 ui.workspace = true
 util.workspace = true
+telemetry.workspace = true
 workspace.workspace = true
-aaykra_actions.workspace = true
+zed_actions.workspace = true
 
 [dev-dependencies]
 

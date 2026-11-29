@@ -16,6 +16,7 @@ doctest = false
 default = []
 
 test-support = [
+    "call/test-support",
     "client/test-support",
 
     "gpui/test-support",
@@ -28,18 +29,24 @@ test-support = [
 ]
 
 [dependencies]
+agent_settings.workspace = true
 anyhow.workspace = true
 auto_update.workspace = true
 fs.workspace = true
-i18n.workspace = true
 platform_title_bar.workspace = true
+call.workspace = true
+channel.workspace = true
 chrono.workspace = true
 client.workspace = true
+cloud_api_types.workspace = true
+command_palette_hooks.workspace = true
 db.workspace = true
 
 git_ui_core.workspace = true
-gpui.workspace = true
+gpui = { workspace = true, features = ["screen-capture"] }
 icons.workspace = true
+livekit_client.workspace = true
+path.workspace = true
 project.workspace = true
 recent_projects.workspace = true
 remote.workspace = true
@@ -50,14 +57,16 @@ schemars.workspace = true
 serde.workspace = true
 settings.workspace = true
 smallvec.workspace = true
+telemetry.workspace = true
 theme.workspace = true
 ui.workspace = true
 util.workspace = true
 workspace.workspace = true
-aaykra_actions.workspace = true
+zed_actions.workspace = true
 arrayvec = "0.7.6"
 
 [dev-dependencies]
+call = { workspace = true, features = ["test-support"] }
 client = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 project = { workspace = true, features = ["test-support"] }
@@ -66,5 +75,6 @@ remote = { workspace = true, features = ["test-support"] }
 rpc = { workspace = true, features = ["test-support"] }
 semver.workspace = true
 settings = { workspace = true, features = ["test-support"] }
+theme_settings.workspace = true
 util = { workspace = true, features = ["test-support"] }
 workspace = { workspace = true, features = ["test-support"] }

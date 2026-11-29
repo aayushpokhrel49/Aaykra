@@ -17,7 +17,6 @@ test-support = []
 
 [dependencies]
 anyhow.workspace = true
-futures.workspace = true
 gpui.workspace = true
 indoc.workspace = true
 inventory.workspace = true
@@ -27,8 +26,8 @@ release_channel.workspace = true
 sqlez.workspace = true
 sqlez_macros.workspace = true
 util.workspace = true
-uuid.workspace = true
-aaykra_env_vars.workspace = true
+uuid = { workspace = true, features = ["v5", "v7"] }
+zed_env_vars.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

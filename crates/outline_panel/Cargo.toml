@@ -23,7 +23,6 @@ fuzzy.workspace = true
 futures.workspace = true
 git.workspace = true
 gpui.workspace = true
-i18n.workspace = true
 language.workspace = true
 log.workspace = true
 menu.workspace = true
@@ -40,7 +39,7 @@ ui.workspace = true
 util.workspace = true
 workspace.workspace = true
 worktree.workspace = true
-aaykra_actions.workspace = true
+zed_actions.workspace = true
 
 [dev-dependencies]
 buffer_diff.workspace = true

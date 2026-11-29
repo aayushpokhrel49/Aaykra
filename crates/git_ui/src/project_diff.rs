@@ -9,14 +9,13 @@ use anyhow::{Context as _, Result};
 use buffer_diff::DiffHunkSecondaryStatus;
 use editor::{
     DefaultDiffHunkRenderer, Editor, EditorEvent, SplittableEditor,
-    actions::{GoToHunk, GoToPreviousHunk},
+    actions::{GoToHunk, GoToPreviousHunk, SendReviewToAgent},
 };
 use git::{Commit, StageAll, StageAndNext, ToggleStaged, UnstageAll, UnstageAndNext};
 use gpui::{
     Action, App, AppContext as _, Entity, EventEmitter, FocusHandle, Focusable, Render,
     Subscription, Task, WeakEntity, actions,
 };
-use i18n::t;
 use language::Capability;
 use multi_buffer::MultiBuffer;
 use project::{
@@ -38,7 +37,7 @@ use workspace::{
     item::{Item, ItemEvent, ItemHandle, SaveOptions},
     searchable::SearchableItemHandle,
 };
-use aaykra_actions::git as git_actions;
+use zed_actions::git as git_actions;
 
 actions!(
     git,
@@ -53,6 +52,8 @@ actions!(
         ToggleDiffBase,
         /// Adds files to the git staging area.
         Add,
+        /// Opens a new agent thread with the branch diff for review.
+        ReviewDiff,
         LeaderAndFollower,
         /// Compare with a specific branch
         CompareWithBranch,
@@ -133,6 +134,14 @@ impl ProjectDiff {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        telemetry::event!(
+            "Git Diff Opened",
+            source = if entry.is_some() {
+                "Git Panel"
+            } else {
+                "Action"
+            }
+        );
         let intended_repo = workspace.project().read(cx).active_repository(cx);
 
         let existing = workspace.items_of_type::<Self>(cx).next();
@@ -182,6 +191,7 @@ impl ProjectDiff {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        telemetry::event!("Git Diff Opened", source = "Agent Panel");
         let existing = workspace.items_of_type::<Self>(cx).next();
         let project_diff = if let Some(existing) = existing {
             workspace.activate_item(&existing, true, true, window, cx);
@@ -232,7 +242,7 @@ impl ProjectDiff {
             DiffMultibuffer::new(
                 branch_diff,
                 Capability::ReadWrite,
-                t!("No uncommitted changes"),
+                "No uncommitted changes",
                 move |editor, cx| {
                     editor.set_diff_hunk_renderer(Some(Arc::new(DefaultDiffHunkRenderer)), cx);
                     editor.rhs_editor().update(cx, |rhs_editor, _cx| {
@@ -314,6 +324,11 @@ impl ProjectDiff {
 
     pub fn calculate_changed_lines(&self, cx: &App) -> (u32, u32) {
         self.diff.read(cx).calculate_changed_lines(cx)
+    }
+
+    /// Returns the total count of review comments across all hunks/files.
+    pub fn total_review_comment_count(&self, cx: &App) -> usize {
+        self.diff.read(cx).total_review_comment_count()
     }
 
     /// Returns the splittable editor of the currently-shown diff view.
@@ -432,7 +447,11 @@ impl Item for ProjectDiff {
     }
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
-        t!("Uncommitted Changes")
+        "Uncommitted Changes".into()
+    }
+
+    fn telemetry_event_text(&self) -> Option<&'static str> {
+        Some("Project Diff Opened")
     }
 
     fn as_searchable(&self, _: &Entity<Self>, cx: &App) -> Option<Box<dyn SearchableItemHandle>> {
@@ -797,6 +816,7 @@ impl Render for ProjectDiffToolbar {
         };
         let focus_handle = project_diff.focus_handle(cx);
         let button_states = project_diff.read(cx).button_states(cx);
+        let review_count = project_diff.read(cx).total_review_comment_count(cx);
 
         let (additions, deletions) = project_diff.read(cx).calculate_changed_lines(cx);
         let is_multibuffer_empty = project_diff.read(cx).multibuffer(cx).read(cx).is_empty();
@@ -826,7 +846,7 @@ impl Render for ProjectDiffToolbar {
                             .icon_size(IconSize::Small)
                             .disabled(!button_states.prev_next)
                             .tooltip(Tooltip::for_action_title_in(
-                                t!("Go to Previous Hunk"),
+                                "Go to Previous Hunk",
                                 &GoToPreviousHunk,
                                 &focus_handle,
                             ))
@@ -839,7 +859,7 @@ impl Render for ProjectDiffToolbar {
                             .icon_size(IconSize::Small)
                             .disabled(!button_states.prev_next)
                             .tooltip(Tooltip::for_action_title_in(
-                                t!("Go to Next Hunk"),
+                                "Go to Next Hunk",
                                 &GoToHunk,
                                 &focus_handle,
                             ))
@@ -853,9 +873,9 @@ impl Render for ProjectDiffToolbar {
                 h_group_sm()
                     .when(button_states.selection, |this| {
                         this.child(
-                            Button::new("stage", t!("Toggle Staged"))
+                            Button::new("stage", "Toggle Staged")
                                 .tooltip(Tooltip::for_action_title_in(
-                                    t!("Toggle Staged"),
+                                    "Toggle Staged",
                                     &ToggleStaged,
                                     &focus_handle,
                                 ))
@@ -867,10 +887,10 @@ impl Render for ProjectDiffToolbar {
                     })
                     .when(!button_states.selection, |this| {
                         this.child(
-                            Button::new("stage", t!("Stage"))
+                            Button::new("stage", "Stage")
                                 .disabled(!button_states.stage)
                                 .tooltip(Tooltip::for_action_title_in(
-                                    t!("Stage and Go to Next Hunk"),
+                                    "Stage and Go to Next Hunk",
                                     &StageAndNext,
                                     &focus_handle,
                                 ))
@@ -879,10 +899,10 @@ impl Render for ProjectDiffToolbar {
                                 })),
                         )
                         .child(
-                            Button::new("unstage", t!("Unstage"))
+                            Button::new("unstage", "Unstage")
                                 .disabled(!button_states.unstage)
                                 .tooltip(Tooltip::for_action_title_in(
-                                    t!("Unstage and Go to Next Hunk"),
+                                    "Unstage and Go to Next Hunk",
                                     &UnstageAndNext,
                                     &focus_handle,
                                 ))
@@ -897,10 +917,10 @@ impl Render for ProjectDiffToolbar {
                 button_states.unstage_all && !button_states.stage_all,
                 |this| {
                     this.child(
-                        Button::new("unstage-all", t!("Unstage All"))
+                        Button::new("unstage-all", "Unstage All")
                             .width(stage_all_button_width)
                             .tooltip(Tooltip::for_action_title_in(
-                                t!("Unstage All Changes"),
+                                "Unstage All Changes",
                                 &UnstageAll,
                                 &focus_handle,
                             ))
@@ -914,11 +934,11 @@ impl Render for ProjectDiffToolbar {
                 !button_states.unstage_all || button_states.stage_all,
                 |this| {
                     this.child(
-                        Button::new("stage-all", t!("Stage All"))
+                        Button::new("stage-all", "Stage All")
                             .width(stage_all_button_width)
                             .disabled(!button_states.stage_all)
                             .tooltip(Tooltip::for_action_title_in(
-                                t!("Stage All Changes"),
+                                "Stage All Changes",
                                 &StageAll,
                                 &focus_handle,
                             ))
@@ -930,9 +950,9 @@ impl Render for ProjectDiffToolbar {
             )
             .child(Divider::vertical())
             .child(
-                Button::new("commit", t!("Commit"))
+                Button::new("commit", "Commit")
                     .tooltip(Tooltip::for_action_title_in(
-                        t!("Commit"),
+                        "Commit",
                         &Commit,
                         &focus_handle,
                     ))
@@ -940,7 +960,36 @@ impl Render for ProjectDiffToolbar {
                         this.dispatch_action(&Commit, window, cx);
                     })),
             )
+            .when(review_count > 0, |el| {
+                el.child(Divider::vertical()).child(
+                    render_send_review_to_agent_button(review_count, &focus_handle).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.dispatch_action(&SendReviewToAgent, window, cx)
+                        }),
+                    ),
+                )
+            })
     }
+}
+
+pub(crate) fn render_send_review_to_agent_button(
+    review_count: usize,
+    focus_handle: &FocusHandle,
+) -> Button {
+    Button::new(
+        "send-review",
+        format!("Send Review to Agent ({})", review_count),
+    )
+    .start_icon(
+        Icon::new(IconName::ZedAssistant)
+            .size(IconSize::Small)
+            .color(Color::Muted),
+    )
+    .tooltip(Tooltip::for_action_title_in(
+        "Send all review comments to the Agent panel",
+        &SendReviewToAgent,
+        focus_handle,
+    ))
 }
 
 #[cfg(test)]
@@ -950,7 +999,7 @@ mod tests {
     use editor::test::editor_test_context::{EditorTestContext, assert_state_with_diff};
     use gpui::{TestAppContext, VisualTestContext};
     use multi_buffer::PathKey;
-    use project::{FakeFs, git_store::MAX_CONCURRENT_BLOB_READS};
+    use project::{FakeFs, git_store::MAX_CONCURRENT_OBJECT_READS};
     use serde_json::json;
     use settings::{DiffViewStyle, GitPanelGroupBy, GitPanelSortBy, SettingsStore};
     use std::path::Path;
@@ -981,7 +1030,7 @@ mod tests {
         });
     }
 
-    use aaykra_actions::git as git_actions;
+    use zed_actions::git as git_actions;
 
     use crate::branch_diff::BranchDiff;
     use crate::project_diff::{self, ProjectDiff};
@@ -1567,7 +1616,7 @@ mod tests {
     async fn test_merge_base_loading_is_incremental(cx: &mut TestAppContext) {
         init_test(cx);
 
-        const FILE_COUNT: usize = MAX_CONCURRENT_BLOB_READS + 4;
+        const FILE_COUNT: usize = MAX_CONCURRENT_OBJECT_READS + 4;
 
         let names = (0..FILE_COUNT)
             .map(|index| format!("f{index:02}.txt"))

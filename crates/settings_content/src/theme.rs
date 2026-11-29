@@ -176,10 +176,6 @@ impl TryFrom<&ThemeColor> for gpui::Rgba {
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize, JsonSchema, MergeFrom)]
 pub struct ThemeSettingsContent {
-    /// The language of Aaykra's interface. `system` follows your system language.
-    ///
-    /// Default: system
-    pub ui_language: Option<UiLanguage>,
     /// The default font size for text in the UI.
     pub ui_font_size: Option<FontSize>,
     /// The name of a font to use for rendering in the UI.
@@ -209,21 +205,19 @@ pub struct ThemeSettingsContent {
     /// The OpenType features to enable for rendering in text buffers.
     #[schemars(default = "default_font_features")]
     pub buffer_font_features: Option<FontFeaturesContent>,
+    /// The name of a font to use for agent responses in the agent panel. Falls back to the UI font if unset.
+    pub agent_ui_font_family: Option<FontFamilyName>,
+    /// The font size for agent responses in the agent panel. Falls back to the UI font size if unset.
+    pub agent_ui_font_size: Option<FontSize>,
+    /// The name of a font to use for user messages in the agent panel. Falls back to the buffer font if unset.
+    pub agent_buffer_font_family: Option<FontFamilyName>,
+    /// The font size for user messages in the agent panel.
+    pub agent_buffer_font_size: Option<FontSize>,
     pub git_commit_buffer_font_size: Option<FontSize>,
-    /// Moved to `markdown_preview.font_family`. Still read so existing settings keep working.
-    #[schemars(skip)]
-    pub markdown_preview_font_family: Option<FontFamilyName>,
-    /// Moved to `markdown_preview.code_font_family`.
-    #[schemars(skip)]
-    pub markdown_preview_code_font_family: Option<FontFamilyName>,
-    /// Moved to `markdown_preview.font_size`.
-    #[schemars(skip)]
-    pub markdown_preview_font_size: Option<FontSize>,
-    /// Moved to `markdown_preview.theme`.
-    #[serde(skip_serializing)]
-    #[schemars(skip)]
-    pub markdown_preview_theme: Option<ThemeSelection>,
-    /// The name of the Aaykra theme to use.
+    /// The name of a font to use for rendering Mermaid diagrams in the agent
+    /// panel and markdown preview. Falls back to the UI font if unset.
+    pub mermaid_font_family: Option<FontFamilyName>,
+    /// The name of the Zed theme to use.
     pub theme: Option<ThemeSelection>,
     /// The name of the icon theme to use.
     pub icon_theme: Option<IconThemeSelection>,
@@ -347,8 +341,8 @@ pub enum ThemeSelection {
     },
 }
 
-pub const DEFAULT_LIGHT_THEME: &'static str = "Aaykra Light";
-pub const DEFAULT_DARK_THEME: &'static str = "Aaykra Dark";
+pub const DEFAULT_LIGHT_THEME: &'static str = "One Light";
+pub const DEFAULT_DARK_THEME: &'static str = "One Dark";
 
 impl Default for ThemeSelection {
     fn default() -> Self {
@@ -419,35 +413,6 @@ pub enum ThemeAppearanceMode {
     /// Use the theme based on the system's appearance.
     #[default]
     System,
-}
-
-/// The language of Aaykra's interface.
-#[derive(
-    Debug,
-    Default,
-    PartialEq,
-    Eq,
-    Clone,
-    Copy,
-    Serialize,
-    Deserialize,
-    JsonSchema,
-    MergeFrom,
-    strum::VariantArray,
-)]
-pub enum UiLanguage {
-    /// Follow the system language.
-    #[default]
-    #[serde(rename = "system")]
-    System,
-    #[serde(rename = "en")]
-    English,
-    #[serde(rename = "zh-CN")]
-    SimplifiedChinese,
-}
-
-impl strum::VariantNames for UiLanguage {
-    const VARIANTS: &'static [&'static str] = &["System", "English", "简体中文"];
 }
 
 /// Specifies the density of the UI.
@@ -1145,6 +1110,61 @@ pub struct ThemeColorsContent {
     /// Deprecated in favor of `version_control_conflict_marker_theirs`.
     #[deprecated]
     pub version_control_conflict_theirs_background: Option<ThemeColor>,
+
+    /// Background color for Vim Normal mode indicator.
+    #[serde(rename = "vim.normal.background")]
+    pub vim_normal_background: Option<ThemeColor>,
+    /// Background color for Vim Insert mode indicator.
+    #[serde(rename = "vim.insert.background")]
+    pub vim_insert_background: Option<ThemeColor>,
+    /// Background color for Vim Replace mode indicator.
+    #[serde(rename = "vim.replace.background")]
+    pub vim_replace_background: Option<ThemeColor>,
+    /// Background color for Vim Visual mode indicator.
+    #[serde(rename = "vim.visual.background")]
+    pub vim_visual_background: Option<ThemeColor>,
+    /// Background color for Vim Visual Line mode indicator.
+    #[serde(rename = "vim.visual_line.background")]
+    pub vim_visual_line_background: Option<ThemeColor>,
+    /// Background color for Vim Visual Block mode indicator.
+    #[serde(rename = "vim.visual_block.background")]
+    pub vim_visual_block_background: Option<ThemeColor>,
+    /// Background color for Vim yank highlight.
+    #[serde(rename = "vim.yank.background")]
+    pub vim_yank_background: Option<ThemeColor>,
+    /// Foreground color for Helix jump labels.
+    #[serde(rename = "vim.helix_jump_label.foreground")]
+    pub vim_helix_jump_label_foreground: Option<ThemeColor>,
+    /// Background color for Vim Helix Normal mode indicator.
+    #[serde(rename = "vim.helix_normal.background")]
+    pub vim_helix_normal_background: Option<ThemeColor>,
+    /// Background color for Vim Helix Select mode indicator.
+    #[serde(rename = "vim.helix_select.background")]
+    pub vim_helix_select_background: Option<ThemeColor>,
+    /// Background color for Vim Normal mode indicator.
+    #[serde(rename = "vim.normal.foreground")]
+    pub vim_normal_foreground: Option<ThemeColor>,
+    /// Foreground color for Vim Insert mode indicator.
+    #[serde(rename = "vim.insert.foreground")]
+    pub vim_insert_foreground: Option<ThemeColor>,
+    /// Foreground color for Vim Replace mode indicator.
+    #[serde(rename = "vim.replace.foreground")]
+    pub vim_replace_foreground: Option<ThemeColor>,
+    /// Foreground color for Vim Visual mode indicator.
+    #[serde(rename = "vim.visual.foreground")]
+    pub vim_visual_foreground: Option<ThemeColor>,
+    /// Foreground color for Vim Visual Line mode indicator.
+    #[serde(rename = "vim.visual_line.foreground")]
+    pub vim_visual_line_foreground: Option<ThemeColor>,
+    /// Foreground color for Vim Visual Block mode indicator.
+    #[serde(rename = "vim.visual_block.foreground")]
+    pub vim_visual_block_foreground: Option<ThemeColor>,
+    /// Foreground color for Vim Helix Normal mode indicator.
+    #[serde(rename = "vim.helix_normal.foreground")]
+    pub vim_helix_normal_foreground: Option<ThemeColor>,
+    /// Foreground color for Vim Helix Select mode indicator.
+    #[serde(rename = "vim.helix_select.foreground")]
+    pub vim_helix_select_foreground: Option<ThemeColor>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, MergeFrom, PartialEq)]

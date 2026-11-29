@@ -4,7 +4,7 @@ use crate::PlatformStyle;
 use crate::utils::capitalize;
 use crate::{Icon, IconName, IconSize, h_flex, prelude::*};
 use gpui::{
-    Action, AnyElement, App, FocusHandle, IntoElement, KeybindingKeystroke, Keystroke,
+    Action, AnyElement, App, FocusHandle, Global, IntoElement, KeybindingKeystroke, Keystroke,
     Modifiers, Window, relative,
 };
 use itertools::Itertools;
@@ -46,10 +46,36 @@ impl Clone for Source {
 pub struct KeyBinding {
     source: Source,
     size: Option<AbsoluteLength>,
+    style: KeyBindingStyle,
+    color: Option<Color>,
     /// The [`PlatformStyle`] to use when displaying this keybinding.
     platform_style: PlatformStyle,
+    /// Determines whether the keybinding is meant for vim mode.
+    vim_mode: bool,
     /// Indicates whether the keybinding is currently disabled.
     disabled: bool,
+}
+
+/// Controls how a [`KeyBinding`] is presented.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyBindingStyle {
+    /// Render each key using compact key dimensions and muted colors.
+    #[default]
+    Default,
+    /// Render keys and modifier symbols using the same metrics and colors as a [`Label`].
+    Label,
+}
+
+struct VimStyle(bool);
+impl Global for VimStyle {}
+
+struct KeyBindingVisibility(bool);
+impl Global for KeyBindingVisibility {}
+
+impl Default for KeyBindingVisibility {
+    fn default() -> Self {
+        Self(true)
+    }
 }
 
 impl KeyBinding {
@@ -76,22 +102,48 @@ impl KeyBinding {
         }
     }
 
-    pub fn new(action: &dyn Action, focus_handle: Option<FocusHandle>, _cx: &App) -> Self {
+    pub fn set_vim_mode(cx: &mut App, enabled: bool) {
+        cx.set_global(VimStyle(enabled));
+    }
+
+    /// Returns whether keybindings use Vim-style notation.
+    pub fn is_vim_mode(cx: &App) -> bool {
+        cx.try_global::<VimStyle>().is_some_and(|g| g.0)
+    }
+
+    /// Sets the application-wide visibility of keybindings.
+    pub fn set_default_visibility(cx: &mut App, visible: bool) {
+        cx.set_global(KeyBindingVisibility(visible));
+        cx.refresh_windows();
+    }
+
+    /// Returns whether keybindings are visible application-wide.
+    pub fn default_visibility(cx: &mut App) -> bool {
+        cx.default_global::<KeyBindingVisibility>().0
+    }
+
+    pub fn new(action: &dyn Action, focus_handle: Option<FocusHandle>, cx: &App) -> Self {
         Self {
             source: Source::Action {
                 action: action.boxed_clone(),
                 focus_handle,
             },
             size: None,
+            style: KeyBindingStyle::Default,
+            color: None,
+            vim_mode: KeyBinding::is_vim_mode(cx),
             platform_style: PlatformStyle::platform(),
             disabled: false,
         }
     }
 
-    pub fn from_keystrokes(keystrokes: Rc<[KeybindingKeystroke]>) -> Self {
+    pub fn from_keystrokes(keystrokes: Rc<[KeybindingKeystroke]>, vim_mode: bool) -> Self {
         Self {
             source: Source::Keystrokes { keystrokes },
             size: None,
+            style: KeyBindingStyle::Default,
+            color: None,
+            vim_mode,
             platform_style: PlatformStyle::platform(),
             disabled: false,
         }
@@ -109,10 +161,27 @@ impl KeyBinding {
         self
     }
 
+    /// Sets how this keybinding is presented.
+    pub fn style(mut self, style: KeyBindingStyle) -> Self {
+        self.style = style;
+        self
+    }
+
+    /// Sets the color used to render the keybinding.
+    pub fn color(mut self, color: Color) -> Self {
+        self.color = Some(color);
+        self
+    }
+
     /// Sets whether this keybinding is currently disabled.
     /// Disabled keybinds will be rendered in a dimmed state.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    fn vim_mode(mut self, vim_mode: bool) -> Self {
+        self.vim_mode = vim_mode;
         self
     }
 
@@ -153,6 +222,7 @@ impl KeyBinding {
                     keystroke.modifiers(),
                     keystroke.key(),
                     self.platform_style,
+                    self.vim_mode,
                 )
             })
             .join(" ");
@@ -165,21 +235,36 @@ fn render_key(
     color: Option<Color>,
     platform_style: PlatformStyle,
     size: impl Into<Option<AbsoluteLength>>,
+    style: KeyBindingStyle,
 ) -> AnyElement {
     let key_icon = icon_for_key(key, platform_style);
     match key_icon {
         Some(icon) => KeyIcon::new(icon, color).size(size).into_any_element(),
         None => {
             let key = capitalize(key);
-            Key::new(&key, color).size(size).into_any_element()
+            match style {
+                KeyBindingStyle::Default => Key::new(&key, color).size(size).into_any_element(),
+                KeyBindingStyle::Label => LabelKey::new(&key, color).size(size).into_any_element(),
+            }
         }
     }
 }
 
 impl RenderOnce for KeyBinding {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if !Self::default_visibility(cx) {
+            return gpui::Empty.into_any_element();
+        }
+
         let render_keybinding = |keystrokes: &[KeybindingKeystroke]| {
-            let color = self.disabled.then_some(Color::Disabled);
+            let color = if self.disabled {
+                Some(Color::Disabled)
+            } else {
+                self.color.or(match self.style {
+                    KeyBindingStyle::Default => None,
+                    KeyBindingStyle::Label => Some(Color::Default),
+                })
+            };
 
             h_flex()
                 .debug_selector(|| {
@@ -197,14 +282,16 @@ impl RenderOnce for KeyBinding {
                 .children(keystrokes.iter().map(|keystroke| {
                     h_flex()
                         .flex_none()
-                        .py_0p5()
+                        .when(self.style == KeyBindingStyle::Default, |this| this.py_0p5())
                         .rounded_xs()
-                        .text_color(cx.theme().colors().text_muted)
-                        .children(render_keybinding_keystroke(
+                        .text_color(color.unwrap_or(Color::Muted).color(cx))
+                        .children(render_keybinding_keystroke_with_style(
                             keystroke,
                             color,
                             self.size,
                             PlatformStyle::platform(),
+                            self.vim_mode,
+                            self.style,
                         ))
                 }))
                 .into_any_element()
@@ -232,35 +319,68 @@ pub fn render_keybinding_keystroke(
     color: Option<Color>,
     size: impl Into<Option<AbsoluteLength>>,
     platform_style: PlatformStyle,
+    vim_mode: bool,
 ) -> Vec<AnyElement> {
-    let use_text = matches!(
+    render_keybinding_keystroke_with_style(
+        keystroke,
+        color,
+        size,
         platform_style,
-        PlatformStyle::Linux | PlatformStyle::Windows
-    );
+        vim_mode,
+        KeyBindingStyle::Default,
+    )
+}
+
+fn render_keybinding_keystroke_with_style(
+    keystroke: &KeybindingKeystroke,
+    color: Option<Color>,
+    size: impl Into<Option<AbsoluteLength>>,
+    platform_style: PlatformStyle,
+    vim_mode: bool,
+    style: KeyBindingStyle,
+) -> Vec<AnyElement> {
+    let use_text = vim_mode
+        || matches!(
+            platform_style,
+            PlatformStyle::Linux | PlatformStyle::Windows
+        );
     let size = size.into();
 
     if use_text {
-        let element = Key::new(
-            keystroke_text(
-                keystroke.modifiers(),
-                keystroke.key(),
-                platform_style,
-            ),
-            color,
-        )
-        .size(size)
-        .into_any_element();
+        let text = keystroke_text(
+            keystroke.modifiers(),
+            keystroke.key(),
+            platform_style,
+            vim_mode,
+        );
+        let element = match style {
+            KeyBindingStyle::Default => Key::new(text, color).size(size).into_any_element(),
+            KeyBindingStyle::Label => LabelKey::new(text, color).size(size).into_any_element(),
+        };
         vec![element]
     } else {
         let mut elements = Vec::new();
-        elements.extend(render_modifiers(
+        let modifiers = render_modifiers_with_style(
             keystroke.modifiers(),
             platform_style,
             color,
             size,
             true,
+            style,
+        )
+        .collect::<Vec<_>>();
+        if style == KeyBindingStyle::Label && !modifiers.is_empty() {
+            elements.push(h_flex().children(modifiers).mr_0p5().into_any_element());
+        } else {
+            elements.extend(modifiers);
+        }
+        elements.push(render_key(
+            keystroke.key(),
+            color,
+            platform_style,
+            size,
+            style,
         ));
-        elements.push(render_key(keystroke.key(), color, platform_style, size));
         elements
     }
 }
@@ -272,7 +392,7 @@ fn icon_for_key(key: &str, platform_style: PlatformStyle) -> Option<IconName> {
         "up" => Some(IconName::ArrowUp),
         "down" => Some(IconName::ArrowDown),
         "backspace" => Some(IconName::Backspace),
-        "delete" => Some(IconName::Backspace),
+        "delete" => Some(IconName::Delete),
         "return" => Some(IconName::Return),
         "enter" => Some(IconName::Return),
         "tab" => Some(IconName::Tab),
@@ -296,6 +416,24 @@ pub fn render_modifiers(
     size: Option<AbsoluteLength>,
     trailing_separator: bool,
 ) -> impl Iterator<Item = AnyElement> {
+    render_modifiers_with_style(
+        modifiers,
+        platform_style,
+        color,
+        size,
+        trailing_separator,
+        KeyBindingStyle::Default,
+    )
+}
+
+fn render_modifiers_with_style(
+    modifiers: &Modifiers,
+    platform_style: PlatformStyle,
+    color: Option<Color>,
+    size: Option<AbsoluteLength>,
+    trailing_separator: bool,
+    style: KeyBindingStyle,
+) -> impl Iterator<Item = AnyElement> {
     #[derive(Clone)]
     enum KeyOrIcon {
         Key(&'static str),
@@ -310,37 +448,42 @@ pub fn render_modifiers(
         windows: KeyOrIcon,
     }
 
+    let mac_modifier = |icon, label| match style {
+        KeyBindingStyle::Default => KeyOrIcon::Icon(icon),
+        KeyBindingStyle::Label => KeyOrIcon::Key(label),
+    };
+
     let table = {
         use KeyOrIcon::*;
 
         [
             Modifier {
                 enabled: modifiers.function,
-                mac: Icon(IconName::Control),
+                mac: mac_modifier(IconName::Control, "Fn"),
                 linux: Key("Fn"),
                 windows: Key("Fn"),
             },
             Modifier {
                 enabled: modifiers.control,
-                mac: Icon(IconName::Control),
+                mac: mac_modifier(IconName::Control, "⌃"),
                 linux: Key("Ctrl"),
                 windows: Key("Ctrl"),
             },
             Modifier {
                 enabled: modifiers.alt,
-                mac: Icon(IconName::Option),
+                mac: mac_modifier(IconName::Option, "⌥"),
                 linux: Key("Alt"),
                 windows: Key("Alt"),
             },
             Modifier {
                 enabled: modifiers.platform,
-                mac: Icon(IconName::Command),
+                mac: mac_modifier(IconName::Command, "⌘"),
                 linux: Key("Super"),
                 windows: Key("Win"),
             },
             Modifier {
                 enabled: modifiers.shift,
-                mac: Icon(IconName::Shift),
+                mac: mac_modifier(IconName::Shift, "⇧"),
                 linux: Key("Shift"),
                 windows: Key("Shift"),
             },
@@ -376,9 +519,15 @@ pub fn render_modifiers(
         })
         .flatten()
         .map(move |key_or_icon| match key_or_icon {
-            KeyOrIcon::Key(key) => Key::new(key, color).size(size).into_any_element(),
+            KeyOrIcon::Key(key) => match style {
+                KeyBindingStyle::Default => Key::new(key, color).size(size).into_any_element(),
+                KeyBindingStyle::Label => LabelKey::new(key, color).size(size).into_any_element(),
+            },
             KeyOrIcon::Icon(icon) => KeyIcon::new(icon, color).size(size).into_any_element(),
-            KeyOrIcon::Plus => "+".into_any_element(),
+            KeyOrIcon::Plus => match style {
+                KeyBindingStyle::Default => "+".into_any_element(),
+                KeyBindingStyle::Label => LabelKey::new("+", color).size(size).into_any_element(),
+            },
         })
 }
 
@@ -429,6 +578,41 @@ impl Key {
 }
 
 #[derive(IntoElement)]
+struct LabelKey {
+    key: SharedString,
+    color: Option<Color>,
+    size: Option<AbsoluteLength>,
+}
+
+impl RenderOnce for LabelKey {
+    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let size = self
+            .size
+            .map(|size| LabelSize::Custom(size.to_rems(window.rem_size())))
+            .unwrap_or_default();
+
+        Label::new(self.key)
+            .size(size)
+            .color(self.color.unwrap_or(Color::Default))
+    }
+}
+
+impl LabelKey {
+    fn new(key: impl Into<SharedString>, color: Option<Color>) -> Self {
+        Self {
+            key: key.into(),
+            color,
+            size: None,
+        }
+    }
+
+    fn size(mut self, size: impl Into<Option<AbsoluteLength>>) -> Self {
+        self.size = size.into();
+        self
+    }
+}
+
+#[derive(IntoElement)]
 pub struct KeyIcon {
     icon: IconName,
     color: Option<Color>,
@@ -466,25 +650,41 @@ pub fn text_for_action(action: &dyn Action, window: &Window, cx: &App) -> Option
     Some(text_for_keybinding_keystrokes(key_binding.keystrokes(), cx))
 }
 
-pub fn text_for_keystrokes(keystrokes: &[Keystroke], _cx: &App) -> String {
+pub fn text_for_keystrokes(keystrokes: &[Keystroke], cx: &App) -> String {
     let platform_style = PlatformStyle::platform();
+    let vim_enabled = KeyBinding::is_vim_mode(cx);
     keystrokes
         .iter()
-        .map(|keystroke| keystroke_text(&keystroke.modifiers, &keystroke.key, platform_style))
+        .map(|keystroke| {
+            keystroke_text(
+                &keystroke.modifiers,
+                &keystroke.key,
+                platform_style,
+                vim_enabled,
+            )
+        })
         .join(" ")
 }
 
-pub fn text_for_keybinding_keystrokes(keystrokes: &[KeybindingKeystroke], _cx: &App) -> String {
+pub fn text_for_keybinding_keystrokes(keystrokes: &[KeybindingKeystroke], cx: &App) -> String {
     let platform_style = PlatformStyle::platform();
+    let vim_enabled = KeyBinding::is_vim_mode(cx);
     keystrokes
         .iter()
-        .map(|keystroke| keystroke_text(keystroke.modifiers(), keystroke.key(), platform_style))
+        .map(|keystroke| {
+            keystroke_text(
+                keystroke.modifiers(),
+                keystroke.key(),
+                platform_style,
+                vim_enabled,
+            )
+        })
         .join(" ")
 }
 
-pub fn text_for_keystroke(modifiers: &Modifiers, key: &str, _cx: &App) -> String {
+pub fn text_for_keystroke(modifiers: &Modifiers, key: &str, cx: &App) -> String {
     let platform_style = PlatformStyle::platform();
-    keystroke_text(modifiers, key, platform_style)
+    keystroke_text(modifiers, key, platform_style, KeyBinding::is_vim_mode(cx))
 }
 
 /// Returns a textual representation of the given [`Keystroke`].
@@ -492,54 +692,72 @@ fn keystroke_text(
     modifiers: &Modifiers,
     key: &str,
     platform_style: PlatformStyle,
+    vim_mode: bool,
 ) -> String {
     let mut text = String::new();
     let delimiter = '-';
 
     if modifiers.function {
-        text.push_str("Fn");
+        match vim_mode {
+            false => text.push_str("Fn"),
+            true => text.push_str("fn"),
+        }
+
         text.push(delimiter);
     }
 
     if modifiers.control {
-        match platform_style {
-            PlatformStyle::Mac => text.push_str("Control"),
-            PlatformStyle::Linux | PlatformStyle::Windows => text.push_str("Ctrl"),
+        match (platform_style, vim_mode) {
+            (PlatformStyle::Mac, false) => text.push_str("Control"),
+            (PlatformStyle::Linux | PlatformStyle::Windows, false) => text.push_str("Ctrl"),
+            (_, true) => text.push_str("ctrl"),
         }
 
         text.push(delimiter);
     }
 
     if modifiers.platform {
-        match platform_style {
-            PlatformStyle::Mac => text.push_str("Command"),
-            PlatformStyle::Linux => text.push_str("Super"),
-            PlatformStyle::Windows => text.push_str("Win"),
+        match (platform_style, vim_mode) {
+            (PlatformStyle::Mac, false) => text.push_str("Command"),
+            (PlatformStyle::Mac, true) => text.push_str("cmd"),
+            (PlatformStyle::Linux, false) => text.push_str("Super"),
+            (PlatformStyle::Linux, true) => text.push_str("super"),
+            (PlatformStyle::Windows, false) => text.push_str("Win"),
+            (PlatformStyle::Windows, true) => text.push_str("win"),
         }
 
         text.push(delimiter);
     }
 
     if modifiers.alt {
-        match platform_style {
-            PlatformStyle::Mac => text.push_str("Option"),
-            PlatformStyle::Linux | PlatformStyle::Windows => text.push_str("Alt"),
+        match (platform_style, vim_mode) {
+            (PlatformStyle::Mac, false) => text.push_str("Option"),
+            (PlatformStyle::Mac, true) => text.push_str("option"),
+            (PlatformStyle::Linux | PlatformStyle::Windows, false) => text.push_str("Alt"),
+            (_, true) => text.push_str("alt"),
         }
 
         text.push(delimiter);
     }
 
     if modifiers.shift {
-        text.push_str("Shift");
+        match (platform_style, vim_mode) {
+            (_, false) => text.push_str("Shift"),
+            (_, true) => text.push_str("shift"),
+        }
         text.push(delimiter);
     }
 
-    let key = match key {
-        "pageup" => "PageUp",
-        "pagedown" => "PageDown",
-        key => &capitalize(key),
-    };
-    text.push_str(key);
+    if vim_mode {
+        text.push_str(key)
+    } else {
+        let key = match key {
+            "pageup" => "PageUp",
+            "pagedown" => "PageDown",
+            key => &capitalize(key),
+        };
+        text.push_str(key);
+    }
 
     text
 }
@@ -555,18 +773,18 @@ impl Component for KeyBinding {
 
     fn description() -> &'static str {
         "A component that displays a key binding, \
-        supporting different platform styles."
+        supporting different platform styles and vim mode."
     }
 
     fn preview(_window: &mut Window, _cx: &mut App) -> AnyElement {
-        fn keybinding(input: &str) -> KeyBinding {
+        fn keybinding(input: &'static str) -> KeyBinding {
             let keystrokes: Rc<[KeybindingKeystroke]> = input
                 .split_whitespace()
                 .filter_map(|chunk| Keystroke::parse(chunk).ok())
                 .map(KeybindingKeystroke::from_keystroke)
                 .collect::<Vec<_>>()
                 .into();
-            KeyBinding::from_keystrokes(keystrokes)
+            KeyBinding::from_keystrokes(keystrokes, false)
         }
 
         v_flex()
@@ -595,6 +813,32 @@ impl Component for KeyBinding {
                         ),
                     ],
                 ),
+                example_group_with_title(
+                    "Vim Mode Style",
+                    vec![
+                        single_example(
+                            "Simple",
+                            keybinding("s")
+                                .platform_style(PlatformStyle::Mac)
+                                .vim_mode(true)
+                                .into_any_element(),
+                        ),
+                        single_example(
+                            "With Modifiers",
+                            keybinding("ctrl-s")
+                                .platform_style(PlatformStyle::Linux)
+                                .vim_mode(true)
+                                .into_any_element(),
+                        ),
+                        single_example(
+                            "With other special key",
+                            keybinding("ctrl-escape")
+                                .platform_style(PlatformStyle::Windows)
+                                .vim_mode(true)
+                                .into_any_element(),
+                        ),
+                    ],
+                ),
             ])
             .into_any_element()
     }
@@ -605,13 +849,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_backspace_and_delete_have_distinct_icons() {
+        for platform_style in [
+            PlatformStyle::Mac,
+            PlatformStyle::Linux,
+            PlatformStyle::Windows,
+        ] {
+            let backspace = icon_for_key("backspace", platform_style);
+            let delete = icon_for_key("delete", platform_style);
+            assert!(backspace.is_some());
+            assert!(delete.is_some());
+            assert_ne!(backspace, delete);
+        }
+    }
+
+    #[test]
     fn test_text_for_keystroke() {
         let keystroke = Keystroke::parse("cmd-c").unwrap();
         assert_eq!(
             keystroke_text(
                 &keystroke.modifiers,
                 &keystroke.key,
-                PlatformStyle::Mac
+                PlatformStyle::Mac,
+                false
             ),
             "Command-C".to_string()
         );
@@ -619,7 +879,8 @@ mod tests {
             keystroke_text(
                 &keystroke.modifiers,
                 &keystroke.key,
-                PlatformStyle::Linux
+                PlatformStyle::Linux,
+                false
             ),
             "Super-C".to_string()
         );
@@ -627,7 +888,8 @@ mod tests {
             keystroke_text(
                 &keystroke.modifiers,
                 &keystroke.key,
-                PlatformStyle::Windows
+                PlatformStyle::Windows,
+                false
             ),
             "Win-C".to_string()
         );
@@ -637,7 +899,8 @@ mod tests {
             keystroke_text(
                 &keystroke.modifiers,
                 &keystroke.key,
-                PlatformStyle::Mac
+                PlatformStyle::Mac,
+                false
             ),
             "Control-Option-Delete".to_string()
         );
@@ -645,7 +908,8 @@ mod tests {
             keystroke_text(
                 &keystroke.modifiers,
                 &keystroke.key,
-                PlatformStyle::Linux
+                PlatformStyle::Linux,
+                false
             ),
             "Ctrl-Alt-Delete".to_string()
         );
@@ -653,7 +917,8 @@ mod tests {
             keystroke_text(
                 &keystroke.modifiers,
                 &keystroke.key,
-                PlatformStyle::Windows
+                PlatformStyle::Windows,
+                false
             ),
             "Ctrl-Alt-Delete".to_string()
         );
@@ -663,7 +928,8 @@ mod tests {
             keystroke_text(
                 &keystroke.modifiers,
                 &keystroke.key,
-                PlatformStyle::Mac
+                PlatformStyle::Mac,
+                false
             ),
             "Shift-PageUp".to_string()
         );
@@ -671,7 +937,8 @@ mod tests {
             keystroke_text(
                 &keystroke.modifiers,
                 &keystroke.key,
-                PlatformStyle::Linux
+                PlatformStyle::Linux,
+                false,
             ),
             "Shift-PageUp".to_string()
         );
@@ -679,7 +946,8 @@ mod tests {
             keystroke_text(
                 &keystroke.modifiers,
                 &keystroke.key,
-                PlatformStyle::Windows
+                PlatformStyle::Windows,
+                false
             ),
             "Shift-PageUp".to_string()
         );

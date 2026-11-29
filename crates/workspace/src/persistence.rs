@@ -29,8 +29,8 @@ use project::{
 
 use language::{LanguageName, Toolchain, ToolchainScope};
 use remote::{
-    RemoteConnectionIdentity, RemoteConnectionOptions, SshConnectionOptions, WslConnectionOptions,
-    remote_connection_identity,
+    DockerConnectionOptions, RemoteConnectionIdentity, RemoteConnectionOptions,
+    SshConnectionOptions, WslConnectionOptions,
 };
 use serde::{Deserialize, Serialize};
 use sqlez::{
@@ -1500,7 +1500,7 @@ impl WorkspaceDb {
         log::debug!("Saving workspace at location: {:?}", workspace.location);
         self.write(move |conn| {
             conn.with_savepoint("update_worktrees", || {
-                let remote_connection_id = match workspace.location.clone() {
+                let remote_connection_id = match &workspace.location {
                     SerializedWorkspaceLocation::Local => None,
                     SerializedWorkspaceLocation::Remote(connection_options) => {
                         Some(Self::get_or_create_remote_connection_internal(
@@ -1684,67 +1684,86 @@ impl WorkspaceDb {
 
                 Ok(())
             })
+            .log_err();
         })
-        .await
-        .log_err();
+        .await;
     }
 
     pub(crate) async fn get_or_create_remote_connection(
         &self,
         options: RemoteConnectionOptions,
     ) -> Result<RemoteConnectionId> {
-        self.write(move |conn| Self::get_or_create_remote_connection_internal(conn, options))
+        self.write(move |conn| Self::get_or_create_remote_connection_internal(conn, &options))
             .await
     }
 
     fn get_or_create_remote_connection_internal(
         this: &Connection,
-        options: RemoteConnectionOptions,
+        options: &RemoteConnectionOptions,
     ) -> Result<RemoteConnectionId> {
-        let identity = remote_connection_identity(&options);
         let kind;
-        let user: Option<String>;
+        let user: Option<Cow<'_, str>>;
         let mut host = None;
         let mut port = None;
         let mut distro = None;
+        let mut name = None;
+        let mut container_id = None;
+        let mut use_podman = None;
+        let mut remote_env = None;
 
-        match identity {
-            RemoteConnectionIdentity::Ssh {
-                host: identity_host,
-                username,
-                port: identity_port,
-            } => {
+        match options {
+            RemoteConnectionOptions::Ssh(options) => {
                 kind = RemoteConnectionKind::Ssh;
-                host = Some(identity_host);
-                port = identity_port;
-                user = username;
+                host = Some(options.host.to_cow());
+                port = options.port;
+                user = options.username.as_deref().map(Cow::Borrowed);
             }
-            RemoteConnectionIdentity::Wsl {
-                distro_name,
-                user: identity_user,
-            } => {
+            RemoteConnectionOptions::Wsl(options) => {
                 kind = RemoteConnectionKind::Wsl;
-                distro = Some(distro_name);
-                user = identity_user;
+                distro = Some(options.distro_name.as_str());
+                user = options.user.as_deref().map(Cow::Borrowed);
+            }
+            RemoteConnectionOptions::Docker(options) => {
+                kind = RemoteConnectionKind::Docker;
+                container_id = Some(options.container_id.as_str());
+                user = Some(Cow::Borrowed(options.remote_user.as_str()));
+                name = Some(options.name.as_str());
+                use_podman = Some(options.use_podman);
+                remote_env = serde_json::to_string(&options.remote_env).ok();
             }
             #[cfg(any(test, feature = "test-support"))]
-            RemoteConnectionIdentity::Mock { id } => {
+            RemoteConnectionOptions::Mock(options) => {
                 kind = RemoteConnectionKind::Ssh;
-                host = Some(format!("mock-{}", id));
-                user = Some(format!("mock-user-{}", id));
+                host = Some(format!("mock-{}", options.id).into());
+                user = Some(format!("mock-user-{}", options.id).into());
             }
         }
 
-        Self::get_or_create_remote_connection_query(this, kind, host, port, user, distro)
+        Self::get_or_create_remote_connection_query(
+            this,
+            kind,
+            host.as_deref(),
+            port,
+            user.as_deref(),
+            distro,
+            name,
+            container_id,
+            use_podman,
+            remote_env.as_deref(),
+        )
     }
 
     fn get_or_create_remote_connection_query(
         this: &Connection,
         kind: RemoteConnectionKind,
-        host: Option<String>,
+        host: Option<&str>,
         port: Option<u16>,
-        user: Option<String>,
-        distro: Option<String>,
+        user: Option<&str>,
+        distro: Option<&str>,
+        name: Option<&str>,
+        container_id: Option<&str>,
+        use_podman: Option<bool>,
+        remote_env: Option<&str>,
     ) -> Result<RemoteConnectionId> {
         if let Some(id) = this.select_row_bound(sql!(
             SELECT id
@@ -1754,14 +1773,18 @@ impl WorkspaceDb {
                 host IS ? AND
                 port IS ? AND
                 user IS ? AND
-                distro IS ?
+                distro IS ? AND
+                name IS ? AND
+                container_id IS ?
             LIMIT 1
         ))?((
             kind.serialize(),
-            host.clone(),
+            host,
             port,
-            user.clone(),
-            distro.clone(),
+            user,
+            distro,
+            name,
+            container_id,
         ))? {
             Ok(RemoteConnectionId(id))
         } else {
@@ -1771,10 +1794,24 @@ impl WorkspaceDb {
                     host,
                     port,
                     user,
-                    distro
-                    ) VALUES (?1, ?2, ?3, ?4, ?5)
+                    distro,
+                    name,
+                    container_id,
+                    use_podman,
+                    remote_env
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                 RETURNING id
-            ))?((kind.serialize(), host, port, user, distro))?
+            ))?((
+                kind.serialize(),
+                host,
+                port,
+                user,
+                distro,
+                name,
+                container_id,
+                use_podman,
+                remote_env,
+            ))?
             .context("failed to insert remote project")?;
             Ok(RemoteConnectionId(id))
         }
@@ -1895,17 +1932,29 @@ impl WorkspaceDb {
     fn remote_connections(&self) -> Result<HashMap<RemoteConnectionId, RemoteConnectionOptions>> {
         Ok(self.select(sql!(
             SELECT
-                id, kind, host, port, user, distro
+                id, kind, host, port, user, distro, container_id, name, use_podman, remote_env
             FROM
                 remote_connections
         ))?()?
         .into_iter()
-        .filter_map(|(id, kind, host, port, user, distro)| {
-            Some((
-                RemoteConnectionId(id),
-                Self::remote_connection_from_row(kind, host, port, user, distro)?,
-            ))
-        })
+        .filter_map(
+            |(id, kind, host, port, user, distro, container_id, name, use_podman, remote_env)| {
+                Some((
+                    RemoteConnectionId(id),
+                    Self::remote_connection_from_row(
+                        kind,
+                        host,
+                        port,
+                        user,
+                        distro,
+                        container_id,
+                        name,
+                        use_podman,
+                        remote_env,
+                    )?,
+                ))
+            },
+        )
         .collect())
     }
 
@@ -1913,14 +1962,25 @@ impl WorkspaceDb {
         &self,
         id: RemoteConnectionId,
     ) -> Result<RemoteConnectionOptions> {
-        let (kind, host, port, user, distro) = self.select_row_bound(sql!(
-            SELECT kind, host, port, user, distro
-            FROM remote_connections
-            WHERE id = ?
-        ))?(id.0)?
-        .context("no such remote connection")?;
-        Self::remote_connection_from_row(kind, host, port, user, distro)
-            .context("invalid remote_connection row")
+        let (kind, host, port, user, distro, container_id, name, use_podman, remote_env) =
+            self.select_row_bound(sql!(
+                SELECT kind, host, port, user, distro, container_id, name, use_podman, remote_env
+                FROM remote_connections
+                WHERE id = ?
+            ))?(id.0)?
+            .context("no such remote connection")?;
+        Self::remote_connection_from_row(
+            kind,
+            host,
+            port,
+            user,
+            distro,
+            container_id,
+            name,
+            use_podman,
+            remote_env,
+        )
+        .context("invalid remote_connection row")
     }
 
     fn remote_connection_from_row(
@@ -1929,6 +1989,10 @@ impl WorkspaceDb {
         port: Option<u16>,
         user: Option<String>,
         distro: Option<String>,
+        container_id: Option<String>,
+        name: Option<String>,
+        use_podman: Option<bool>,
+        remote_env: Option<String>,
     ) -> Option<RemoteConnectionOptions> {
         match RemoteConnectionKind::deserialize(&kind)? {
             RemoteConnectionKind::Wsl => Some(RemoteConnectionOptions::Wsl(WslConnectionOptions {
@@ -1941,6 +2005,18 @@ impl WorkspaceDb {
                 username: user,
                 ..Default::default()
             })),
+            RemoteConnectionKind::Docker => {
+                let remote_env: BTreeMap<String, String> =
+                    serde_json::from_str(&remote_env?).ok()?;
+                Some(RemoteConnectionOptions::Docker(DockerConnectionOptions {
+                    container_id: container_id?,
+                    name: name?,
+                    remote_user: user?,
+                    upload_binary_over_docker_exec: false,
+                    use_podman: use_podman?,
+                    remote_env,
+                }))
+            }
         }
     }
 
@@ -2029,7 +2105,7 @@ impl WorkspaceDb {
         let target_remote_connection = match &target.location {
             SerializedWorkspaceLocation::Local => None,
             SerializedWorkspaceLocation::Remote(connection) => {
-                Some(remote_connection_identity(connection))
+                Some(RemoteConnectionIdentity::from(connection))
             }
         };
 
@@ -2043,7 +2119,7 @@ impl WorkspaceDb {
                 let Some(connection_options) = remote_connections.get(&id) else {
                     continue;
                 };
-                Some(remote_connection_identity(connection_options))
+                Some(RemoteConnectionIdentity::from(connection_options))
             } else {
                 None
             };
@@ -2173,61 +2249,6 @@ impl WorkspaceDb {
             });
         }
 
-        Ok(workspaces)
-    }
-
-    query! {
-        fn workspace_window_by_id_query(workspace_id: WorkspaceId) -> Result<Vec<(String, String, Option<u64>, Option<u64>)>> {
-            SELECT paths, paths_order, window_id, remote_connection_id
-            FROM workspaces
-            WHERE workspace_id = ?1
-        }
-    }
-
-    /// Returns restorable locations for the given workspace ids, preserving
-    /// their order. Used to reopen the workspaces that were open when the app
-    /// restarted (e.g. to apply an update), independently of session ids.
-    pub async fn workspace_locations_by_ids(
-        &self,
-        ids: Vec<WorkspaceId>,
-        fs: &dyn Fs,
-    ) -> Result<Vec<SessionWorkspace>> {
-        let mut workspaces = Vec::new();
-        for workspace_id in ids {
-            for (paths, order, window_id, remote_connection_id) in
-                self.workspace_window_by_id_query(workspace_id)?
-            {
-                let paths = PathList::deserialize(&SerializedPathList { paths, order });
-                let window_id = window_id.map(WindowId::from);
-
-                if let Some(remote_connection_id) = remote_connection_id {
-                    let Some(connection_options) = self
-                        .remote_connection(RemoteConnectionId(remote_connection_id))
-                        .with_context(|| {
-                            format!("loading remote connection for workspace {workspace_id:?}")
-                        })
-                        .log_err()
-                    else {
-                        continue;
-                    };
-                    workspaces.push(SessionWorkspace {
-                        workspace_id,
-                        location: SerializedWorkspaceLocation::Remote(connection_options),
-                        paths,
-                        window_id,
-                    });
-                } else if paths.is_empty()
-                    || Self::all_paths_exist_with_a_directory(paths.paths(), fs).await
-                {
-                    workspaces.push(SessionWorkspace {
-                        workspace_id,
-                        location: SerializedWorkspaceLocation::Local,
-                        paths,
-                        window_id,
-                    });
-                }
-            }
-        }
         Ok(workspaces)
     }
 
@@ -2714,14 +2735,16 @@ async fn resolve_local_workspace_identity(fs: &dyn Fs, paths: &PathList) -> Opti
 fn dedupe_recent_workspaces(
     workspaces: impl IntoIterator<Item = RecentWorkspace>,
 ) -> Vec<RecentWorkspace> {
-    let mut indices_by_key: HashMap<(Option<RemoteConnectionIdentity>, Vec<PathBuf>), usize> =
-        HashMap::default();
+    let mut indices_by_key: HashMap<
+        (Option<RemoteConnectionIdentity<'static>>, Vec<PathBuf>),
+        usize,
+    > = HashMap::default();
     let mut result: Vec<RecentWorkspace> = Vec::new();
     for workspace in workspaces {
         let location_identity = match &workspace.location {
             SerializedWorkspaceLocation::Local => None,
             SerializedWorkspaceLocation::Remote(connection) => {
-                Some(remote_connection_identity(connection))
+                Some(RemoteConnectionIdentity::from(connection).into_owned())
             }
         };
         let key = (location_identity, workspace.identity_paths.paths().to_vec());
@@ -2814,7 +2837,7 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
 
         multi_workspace.update(cx, |mw, cx| {
-            mw.retain_active_workspace(cx);
+            mw.open_sidebar(cx);
         });
 
         multi_workspace.update_in(cx, |mw, _, cx| {
@@ -3173,9 +3196,9 @@ mod tests {
                 )],
                 &mut |_, _, _| false,
             )
+            .unwrap();
         })
-        .await
-        .unwrap();
+        .await;
 
         let id = db.next_id().await.unwrap();
         // Assert the empty row got inserted
@@ -3191,9 +3214,9 @@ mod tests {
         db.write(move |conn| {
             conn.exec_bound(sql!(INSERT INTO test_table(text, workspace_id) VALUES (?, ?)))
                 .unwrap()(("test-text-1", id))
+            .unwrap()
         })
-        .await
-        .unwrap();
+        .await;
 
         let test_text_1 = db
             .select_row_bound::<_, String>(sql!(SELECT text FROM test_table WHERE workspace_id = ?))
@@ -3339,18 +3362,18 @@ mod tests {
         db.write(|conn| {
             conn.exec_bound(sql!(INSERT INTO test_table(text, workspace_id) VALUES (?, ?)))
                 .unwrap()(("test-text-1", 1))
+            .unwrap();
         })
-        .await
-        .unwrap();
+        .await;
 
         db.save_workspace(workspace_2.clone()).await;
 
         db.write(|conn| {
             conn.exec_bound(sql!(INSERT INTO test_table(text, workspace_id) VALUES (?, ?)))
                 .unwrap()(("test-text-2", 2))
+            .unwrap();
         })
-        .await
-        .unwrap();
+        .await;
 
         workspace_1.paths = PathList::new(&["/tmp", "/tmp3"]);
         db.save_workspace(workspace_1.clone()).await;
@@ -4695,6 +4718,8 @@ mod tests {
             MultiWorkspaceState {
                 active_workspace_id: Some(WorkspaceId(2)),
                 project_groups: vec![],
+                sidebar_open: true,
+                sidebar_state: None,
             },
         )
         .await;
@@ -4705,6 +4730,8 @@ mod tests {
             MultiWorkspaceState {
                 active_workspace_id: Some(WorkspaceId(3)),
                 project_groups: vec![],
+                sidebar_open: false,
+                sidebar_state: None,
             },
         )
         .await;
@@ -4746,16 +4773,19 @@ mod tests {
         let group_10 = &results[0];
         assert_eq!(group_10.active_workspace.workspace_id, WorkspaceId(2));
         assert_eq!(group_10.state.active_workspace_id, Some(WorkspaceId(2)));
+        assert_eq!(group_10.state.sidebar_open, true);
 
         // Window 20: active_workspace_id = 3 picks workspace 3 (paths /c), sidebar closed.
         let group_20 = &results[1];
         assert_eq!(group_20.active_workspace.workspace_id, WorkspaceId(3));
         assert_eq!(group_20.state.active_workspace_id, Some(WorkspaceId(3)));
+        assert_eq!(group_20.state.sidebar_open, false);
 
         // Orphan: no active_workspace_id, falls back to first workspace (id 4).
         let group_none = &results[2];
         assert_eq!(group_none.active_workspace.workspace_id, WorkspaceId(4));
         assert_eq!(group_none.state.active_workspace_id, None);
+        assert_eq!(group_none.state.sidebar_open, false);
     }
 
     #[gpui::test]
@@ -4914,7 +4944,7 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
 
         multi_workspace.update(cx, |mw, cx| {
-            mw.retain_active_workspace(cx);
+            mw.open_sidebar(cx);
         });
 
         multi_workspace.update_in(cx, |mw, _, cx| {
@@ -5014,7 +5044,7 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
 
         multi_workspace.update(cx, |mw, cx| {
-            mw.retain_active_workspace(cx);
+            mw.open_sidebar(cx);
         });
 
         multi_workspace.update_in(cx, |mw, _, cx| {
@@ -5117,7 +5147,7 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
 
         multi_workspace.update(cx, |mw, cx| {
-            mw.retain_active_workspace(cx);
+            mw.open_sidebar(cx);
         });
 
         multi_workspace.update_in(cx, |mw, _, cx| {
@@ -5229,7 +5259,7 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
 
         multi_workspace.update(cx, |mw, cx| {
-            mw.retain_active_workspace(cx);
+            mw.open_sidebar(cx);
         });
 
         let session_id = format!("close-quit-session-{}", Uuid::new_v4());
@@ -5292,7 +5322,7 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project1.clone(), window, cx));
 
         multi_workspace.update(cx, |mw, cx| {
-            mw.retain_active_workspace(cx);
+            mw.open_sidebar(cx);
         });
 
         let session_id = format!("close-default-session-{}", Uuid::new_v4());
@@ -6081,7 +6111,7 @@ mod tests {
             .add_window_view(|window, cx| MultiWorkspace::test_new(project_2.clone(), window, cx));
 
         multi_workspace.update(cx, |mw, cx| {
-            mw.retain_active_workspace(cx);
+            mw.open_sidebar(cx);
         });
 
         multi_workspace.update_in(cx, |mw, window, cx| {
@@ -6218,7 +6248,7 @@ mod tests {
         let (multi_workspace, cx) = cx
             .add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
 
-        multi_workspace.update(cx, |mw, cx| mw.retain_active_workspace(cx));
+        multi_workspace.update(cx, |mw, cx| mw.open_sidebar(cx));
 
         let workspace_b = multi_workspace.update_in(cx, |mw, window, cx| {
             mw.test_add_workspace(project_b.clone(), window, cx)
@@ -6325,7 +6355,7 @@ mod tests {
         let (multi_workspace, cx) = cx
             .add_window_view(|window, cx| MultiWorkspace::test_new(project_a.clone(), window, cx));
 
-        multi_workspace.update(cx, |mw, cx| mw.retain_active_workspace(cx));
+        multi_workspace.update(cx, |mw, cx| mw.open_sidebar(cx));
 
         let workspace_b = multi_workspace.update_in(cx, |mw, window, cx| {
             mw.test_add_workspace(project_b.clone(), window, cx)

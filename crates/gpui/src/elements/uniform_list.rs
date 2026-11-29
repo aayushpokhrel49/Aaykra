@@ -71,7 +71,7 @@ pub struct UniformList {
 /// Frame state used by the [UniformList].
 pub struct UniformListFrameState {
     items: SmallVec<[AnyElement; 32]>,
-    decorations: SmallVec<[(AnyElement, Option<Pixels>); 2]>,
+    decorations: SmallVec<[AnyElement; 2]>,
 }
 
 /// A handle for controlling the scroll position of a uniform list.
@@ -345,10 +345,10 @@ impl Element for UniformList {
             .padding
             .to_pixels(bounds.size.into(), window.rem_size());
 
-        // Bottom padding scrolls with the items instead of shrinking the viewport.
         let padded_bounds = Bounds::from_corners(
             bounds.origin + point(border.left + padding.left, border.top + padding.top),
-            bounds.bottom_right() - point(border.right + padding.right, border.bottom),
+            bounds.bottom_right()
+                - point(border.right + padding.right, border.bottom + padding.bottom),
         );
 
         let can_scroll_horizontally = matches!(
@@ -364,7 +364,7 @@ impl Element for UniformList {
         };
         let content_size = Size {
             width: content_width,
-            height: longest_item_size.height * self.item_count + padding.bottom,
+            height: longest_item_size.height * self.item_count,
         };
 
         let shared_scroll_offset = self.interactivity.scroll_offset.clone().unwrap();
@@ -394,7 +394,7 @@ impl Element for UniformList {
                 };
 
                 if self.item_count > 0 {
-                    let content_height = item_height * self.item_count + padding.bottom;
+                    let content_height = item_height * self.item_count;
 
                     let is_scrolled_vertically = !scroll_offset.y.is_zero();
                     let max_scroll_offset = padded_bounds.size.height - content_height;
@@ -420,8 +420,7 @@ impl Element for UniformList {
                     }) = shared_scroll_to_item
                     {
                         if y_flipped {
-                            item_index =
-                                self.item_count.saturating_sub(item_index.saturating_add(1));
+                            item_index = self.item_count.saturating_sub(item_index + 1);
                         }
                         let list_height = padded_bounds.size.height;
                         let mut updated_scroll_offset = shared_scroll_offset.borrow_mut();
@@ -471,10 +470,13 @@ impl Element for UniformList {
                         scroll_offset = *updated_scroll_offset
                     }
 
+                    let scroll_top = -scroll_offset.y.to_f64();
+                    let item_height_f64 = item_height.to_f64();
                     let first_visible_element_ix =
-                        (-(scroll_offset.y + padding.top) / item_height).floor() as usize;
-                    let last_visible_element_ix = ((-scroll_offset.y + padded_bounds.size.height)
-                        / item_height)
+                        ((scroll_top - padding.top.to_f64()) / item_height_f64).floor() as usize;
+                    let last_visible_element_ix = ((scroll_top
+                        + padded_bounds.size.height.to_f64())
+                        / item_height_f64)
                         .ceil() as usize;
 
                     let visible_range = first_visible_element_ix
@@ -493,9 +495,9 @@ impl Element for UniformList {
                     let content_mask = ContentMask { bounds };
                     window.with_content_mask(Some(content_mask), |window| {
                         for (mut item, ix) in items.into_iter().zip(visible_range.clone()) {
+                            let item_top = item_height_f64 * ix as f64 - scroll_top;
                             let item_origin = padded_bounds.origin
-                                + scroll_offset
-                                + point(Pixels::ZERO, item_height * ix);
+                                + point(scroll_offset.x, Pixels::from(item_top));
 
                             let available_width = if can_scroll_horizontally {
                                 padded_bounds.size.width + scroll_offset.x.abs()
@@ -513,8 +515,8 @@ impl Element for UniformList {
 
                         let bounds =
                             Bounds::new(padded_bounds.origin + scroll_offset, padded_bounds.size);
-                        for decoration_source in &self.decorations {
-                            let mut decoration = decoration_source.as_ref().compute(
+                        for decoration in &self.decorations {
+                            let mut decoration = decoration.as_ref().compute(
                                 visible_range.clone(),
                                 bounds,
                                 scroll_offset,
@@ -529,9 +531,7 @@ impl Element for UniformList {
                             );
                             decoration.layout_as_root(available_space, window, cx);
                             decoration.prepaint_at(bounds.origin, window, cx);
-                            frame_state
-                                .decorations
-                                .push((decoration, decoration_source.covered_bottom(cx)));
+                            frame_state.decorations.push(decoration);
                         }
                     });
                 }
@@ -559,45 +559,14 @@ impl Element for UniformList {
             window,
             cx,
             |_, window, cx| {
-                let covered_bottoms: SmallVec<[Option<Pixels>; 2]> = request_layout
-                    .decorations
-                    .iter()
-                    .map(|(_, covered_bottom)| *covered_bottom)
-                    .collect();
-                let mask_below_coverings_from = |start: usize| {
-                    let top = covered_bottoms
-                        .iter()
-                        .skip(start)
-                        .flatten()
-                        .fold(bounds.top(), |top, bottom| top.max(*bottom));
-                    ContentMask {
-                        bounds: Bounds::from_corners(
-                            point(bounds.left(), top),
-                            bounds.bottom_right(),
-                        ),
-                    }
-                };
-
-                window.with_content_mask(Some(mask_below_coverings_from(0)), |window| {
-                    for item in &mut request_layout.items {
-                        item.paint(window, cx);
-                    }
-                });
-                for (ix, (decoration, _)) in request_layout.decorations.iter_mut().enumerate() {
-                    window.with_content_mask(Some(mask_below_coverings_from(ix + 1)), |window| {
-                        decoration.paint(window, cx);
-                    });
+                for item in &mut request_layout.items {
+                    item.paint(window, cx);
+                }
+                for decoration in &mut request_layout.decorations {
+                    decoration.paint(window, cx);
                 }
             },
         )
-    }
-}
-
-impl IntoElement for UniformList {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 
@@ -616,12 +585,6 @@ pub trait UniformListDecoration {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement;
-
-    /// The window y coordinate down to which the last computed decoration hides the list.
-    /// Items and earlier decorations are not painted above it.
-    fn covered_bottom(&self, _cx: &App) -> Option<Pixels> {
-        None
-    }
 }
 
 impl<T: UniformListDecoration + 'static> UniformListDecoration for Entity<T> {
@@ -646,10 +609,6 @@ impl<T: UniformListDecoration + 'static> UniformListDecoration for Entity<T> {
                 cx,
             )
         })
-    }
-
-    fn covered_bottom(&self, cx: &App) -> Option<Pixels> {
-        self.read(cx).covered_bottom(cx)
     }
 }
 
@@ -723,10 +682,10 @@ impl UniformList {
     }
 
     /// Sets whether the list is flipped vertically, such that item 0 appears at the bottom.
-    pub fn y_flipped(mut self, y_flipped: bool) -> Self {
+    pub fn y_flipped(self, y_flipped: bool) -> Self {
         if let Some(ref scroll_handle) = self.scroll_handle {
             let mut scroll_state = scroll_handle.0.borrow_mut();
-            let mut base_handle = &scroll_state.base_handle;
+            let base_handle = &scroll_state.base_handle;
             let offset = base_handle.offset();
             match scroll_state.last_item_size {
                 Some(last_size) if scroll_state.y_flipped != y_flipped => {
@@ -900,76 +859,70 @@ mod test {
     }
 
     #[gpui::test]
-    fn test_items_are_not_painted_under_a_covering_decoration(cx: &mut TestAppContext) {
+    fn test_item_positions_far_down_long_list(cx: &mut TestAppContext) {
         use crate::{
-            AnyElement, App, Background, Bounds, Context, Pixels, Point, UniformListDecoration,
-            Window, blue, div, prelude::*, px, red, uniform_list,
+            Bounds, Context, Pixels, UniformListScrollHandle, Window, canvas, point, prelude::*,
+            px, uniform_list,
         };
-        use std::ops::Range;
+        use std::{cell::RefCell, ops::Range, rc::Rc};
 
-        const COVERED_HEIGHT: f32 = 30.;
-
-        struct Cover;
-
-        impl UniformListDecoration for Cover {
-            fn compute(
-                &self,
-                _visible_range: Range<usize>,
-                _bounds: Bounds<Pixels>,
-                _scroll_offset: Point<Pixels>,
-                _item_height: Pixels,
-                _item_count: usize,
-                _window: &mut Window,
-                _cx: &mut App,
-            ) -> AnyElement {
-                div()
-                    .w(px(100.))
-                    .h(px(COVERED_HEIGHT))
-                    .bg(blue())
-                    .into_any_element()
-            }
-
-            fn covered_bottom(&self, _cx: &App) -> Option<Pixels> {
-                Some(px(COVERED_HEIGHT))
-            }
+        struct TestView {
+            scroll_handle: UniformListScrollHandle,
+            item_bounds: Rc<RefCell<Vec<(usize, Bounds<Pixels>)>>>,
         }
-
-        struct TestView;
 
         impl Render for TestView {
-            fn render(
-                &mut self,
-                _window: &mut Window,
-                _cx: &mut Context<Self>,
-            ) -> impl IntoElement {
-                div().size_full().child(
-                    uniform_list("entries", 10, |range: Range<usize>, _window, _cx| {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let item_bounds = self.item_bounds.clone();
+                uniform_list(
+                    "entries",
+                    10_000_000,
+                    cx.processor(move |_, range: Range<usize>, _window, _cx| {
                         range
-                            .map(|ix| div().id(ix).h(px(20.)).bg(red()))
-                            .collect::<Vec<_>>()
-                    })
-                    .with_decoration(Cover)
-                    .h(px(200.)),
+                            .map(|ix| {
+                                let item_bounds = item_bounds.clone();
+                                canvas(
+                                    move |bounds, _, _| item_bounds.borrow_mut().push((ix, bounds)),
+                                    |_, _, _, _| {},
+                                )
+                                .w_full()
+                                .h(px(24.0))
+                            })
+                            .collect()
+                    }),
                 )
+                .track_scroll(&self.scroll_handle)
+                .h(px(200.0))
             }
         }
 
-        let (_view, cx) = cx.add_window_view(|_, _| TestView);
-        let (quads, scale_factor) =
-            cx.update(|window, _| (window.painted_quads(), window.scale_factor()));
-        let covered_bottom = px(COVERED_HEIGHT).scale(scale_factor);
+        let item_bounds = Rc::new(RefCell::new(Vec::new()));
+        let (view, cx) = cx.add_window_view(|_, _| TestView {
+            scroll_handle: UniformListScrollHandle::new(),
+            item_bounds: item_bounds.clone(),
+        });
 
-        let item_masks: Vec<_> = quads
-            .iter()
-            .filter(|quad| quad.background == Background::from(red()))
-            .map(|quad| quad.content_mask.bounds.origin.y)
-            .collect();
-        assert!(!item_masks.is_empty());
-        assert!(item_masks.iter().all(|top| *top >= covered_bottom));
+        // Past 2^27px, f32 can only represent multiples of 16px. This offset is 16px into item
+        // 9_000_002, and the items must still be laid out 24px apart from that point.
+        item_bounds.borrow_mut().clear();
+        view.update(cx, |view, cx| {
+            view.scroll_handle
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(point(px(0.0), px(-216_000_064.0)));
+            cx.notify();
+        });
+        cx.run_until_parked();
 
-        let cover = quads
+        let item_tops = item_bounds
+            .borrow()
             .iter()
-            .find(|quad| quad.background == Background::from(blue()));
-        assert!(cover.is_some_and(|quad| quad.content_mask.bounds.origin.y < covered_bottom));
+            .map(|(ix, bounds)| (*ix, bounds.origin.y))
+            .collect::<Vec<_>>();
+        let expected_tops = (9_000_002..9_000_011)
+            .map(|ix| (ix, px(-16.0 + 24.0 * (ix - 9_000_002) as f32)))
+            .collect::<Vec<_>>();
+        assert_eq!(item_tops, expected_tops);
     }
 }
