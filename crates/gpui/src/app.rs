@@ -3142,6 +3142,15 @@ impl App {
         self.asset_entry::<A>(source).get()
     }
 
+    /// Returns a cached asset result without starting a load.
+    pub(crate) fn peek_asset<A: Asset>(&self, source: &A::Source) -> Option<A::Output> {
+        let asset_id = (TypeId::of::<A>(), hash(source));
+        self.loading_assets
+            .get(&asset_id)
+            .and_then(|entry| entry.downcast_ref::<CachedLoad<A::Output>>())
+            .and_then(|entry| entry.get())
+    }
+
     pub(crate) fn asset_entry<A: Asset>(&mut self, source: &A::Source) -> &CachedLoad<A::Output> {
         let asset_id = (TypeId::of::<A>(), hash(source));
         if !self.loading_assets.contains_key(&asset_id) {
