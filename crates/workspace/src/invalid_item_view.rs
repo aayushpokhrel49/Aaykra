@@ -7,7 +7,7 @@ use ui::{
     KeyBinding, Label, LabelCommon, LabelSize, ParentElement, Render, SharedString, Styled as _,
     Window, h_flex, v_flex,
 };
-use zed_actions::workspace::OpenWithSystem;
+use aaykra_actions::workspace::OpenWithSystem;
 
 use crate::{Item, ItemNavHistory, Workspace};
 

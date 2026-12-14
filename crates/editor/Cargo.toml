@@ -105,7 +105,6 @@ util.workspace = true
 uuid.workspace = true
 vim_mode_setting.workspace = true
 workspace.workspace = true
-zed_actions.workspace = true
 aaykra_actions.workspace = true
 i18n.workspace = true
 

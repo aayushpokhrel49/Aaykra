@@ -73,7 +73,6 @@ ui_input.workspace = true
 unindent = { workspace = true, optional = true }
 util.workspace = true
 workspace.workspace = true
-zed_actions.workspace = true
 aaykra_actions.workspace = true
 i18n.workspace = true
 

@@ -48,7 +48,7 @@ use std::{
     time::{Duration, Instant},
 };
 use task::ResolvedTask;
-use zed_actions::{
+use aaykra_actions::{
     buffer_search,
     search::{SelectNextMatch, SelectPreviousMatch, ToggleCaseSensitive},
 };
