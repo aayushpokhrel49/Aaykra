@@ -37,7 +37,7 @@ jobs:
       INPUT_ICF: ${{ inputs.icf }}
       INPUT_OPT_LEVEL: ${{ inputs.opt_level }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref }}
       - name: Install Linux dependencies
