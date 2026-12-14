@@ -260,18 +260,6 @@ message RemoveProjectCollaborator {
   PeerId peer_id = 2;
 }
 
-message GetUsers {
-  repeated uint64 user_ids = 1;
-}
-
-message FuzzySearchUsers {
-  string query = 1;
-}
-
-message UsersResponse {
-  repeated User users = 1;
-}
-
 message RequestContact {
   uint64 responder_id = 1;
 }
