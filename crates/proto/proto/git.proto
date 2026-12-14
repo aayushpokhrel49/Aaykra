@@ -833,13 +833,6 @@ message SearchCommitsResponse {
   repeated string shas = 1;
 }
 
-// These live here rather than in worktree.proto because RepositoryEntry needs
-// StatusEntry and Branch, and git.proto already imports worktree.proto.
-message UpdateProject {
-  uint64 project_id = 1;
-  repeated WorktreeMetadata worktrees = 2;
-}
-
 message UpdateWorktree {
   uint64 project_id = 1;
   uint64 worktree_id = 2;
