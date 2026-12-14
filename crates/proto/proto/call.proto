@@ -334,11 +334,6 @@ message UpdateActiveView {
   View view = 3;
 }
 
-enum PanelId {
-  AssistantPanel = 0;
-  DebugPanel = 1;
-}
-
 message UpdateView {
   ViewId id = 1;
   optional PeerId leader_id = 2;
