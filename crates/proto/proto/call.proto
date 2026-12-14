@@ -1,6 +1,7 @@
 syntax = "proto3";
 package zed.messages;
 
+import "app.proto";
 import "buffer.proto";
 import "channel.proto";
 import "core.proto";
