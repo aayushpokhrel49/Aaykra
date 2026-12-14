@@ -19,7 +19,7 @@ use ui::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 use util::ResultExt as _;
-use zed_actions::agent::ToggleModelSelector;
+use aaykra_actions::agent::ToggleModelSelector;
 
 use crate::model_search;
 use crate::ui::documentation_aside_side;

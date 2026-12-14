@@ -22,7 +22,7 @@ use workspace::{
     },
     workspace_error::{ErrorAction, ErrorSeverity, WorkspaceError},
 };
-use zed_actions::ShowUpdateNotification;
+use aaykra_actions::ShowUpdateNotification;
 
 actions!(
     auto_update,

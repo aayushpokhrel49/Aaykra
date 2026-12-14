@@ -17,7 +17,7 @@ use picker::{Picker, PickerDelegate};
 use settings::SettingsStore;
 use ui::{DocumentationAside, IntoElement, prelude::*};
 use util::ResultExt;
-use zed_actions::agent::OpenSettings;
+use aaykra_actions::agent::OpenSettings;
 
 use crate::model_search;
 use crate::ui::{
