@@ -110,6 +110,7 @@ zed_credentials_provider.workspace = true
 zeroize.workspace = true
 zlog.workspace = true
 ztracing.workspace = true
+i18n.workspace = true
 
 [dev-dependencies]
 client = { workspace = true, features = ["test-support"] }

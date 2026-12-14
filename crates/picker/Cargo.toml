@@ -33,6 +33,7 @@ ui_input.workspace = true
 workspace.workspace = true
 zed_actions.workspace = true
 util.workspace = true
+i18n.workspace = true
 
 [dev-dependencies]
 editor = { workspace = true, features = ["test-support"] }

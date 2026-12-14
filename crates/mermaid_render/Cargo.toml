@@ -17,6 +17,7 @@ test-support = []
 
 [dependencies]
 anyhow.workspace = true
+collections.workspace = true
 gpui.workspace = true
 merman = { workspace = true, features = [
     "layout-cytoscape",
@@ -25,7 +26,9 @@ merman = { workspace = true, features = [
 quick-xml.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+util.workspace = true
 ztracing.workspace = true
+i18n.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

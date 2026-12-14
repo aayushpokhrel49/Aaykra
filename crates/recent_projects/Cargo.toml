@@ -50,6 +50,8 @@ workspace.workspace = true
 worktree.workspace = true
 zed_actions.workspace = true
 indoc.workspace = true
+aaykra_actions.workspace = true
+i18n.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-registry.workspace = true

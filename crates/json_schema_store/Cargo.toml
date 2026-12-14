@@ -40,3 +40,4 @@ snippet_provider.workspace = true
 task.workspace = true
 theme.workspace = true
 util.workspace = true
+i18n.workspace = true

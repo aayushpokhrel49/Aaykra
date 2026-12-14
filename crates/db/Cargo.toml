@@ -28,6 +28,7 @@ sqlez_macros.workspace = true
 util.workspace = true
 uuid = { workspace = true, features = ["v5", "v7"] }
 zed_env_vars.workspace = true
+aaykra_env_vars.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

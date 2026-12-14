@@ -74,6 +74,8 @@ util.workspace = true
 workspace.workspace = true
 zed_actions.workspace = true
 zed_credentials_provider.workspace = true
+aaykra_actions.workspace = true
+i18n.workspace = true
 
 [dev-dependencies]
 credentials_provider = { workspace = true, features = ["test-support"] }

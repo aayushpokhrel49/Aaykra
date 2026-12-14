@@ -32,7 +32,7 @@ jobs:
       # peak linker memory and disk usage.
       CARGO_PROFILE_RELEASE_DEBUG: '0'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Free disk space
         run: |
           sudo rm -rf \
@@ -61,6 +61,8 @@ jobs:
           sudo chmod 600 /swapfile-extra
           sudo mkswap /swapfile-extra
           sudo swapon /swapfile-extra
+          # Keep the kernel on RAM and only spill to swap under real pressure.
+          sudo sysctl vm.swappiness=10
           swapon --show
           free -h
       - name: Install Linux dependencies
@@ -74,9 +76,12 @@ jobs:
         run: echo stable > crates/aaykra/RELEASE_CHANNEL
       - name: Build Debian package
         run: ./script/bundle-deb
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: aaykra-nightly-deb
           path: target/aaykra_*_*.deb
           if-no-files-found: error
           retention-days: 14
+          # The .deb is already compressed; skipping artifact compression avoids
+          # spending several minutes re-compressing it.
+          compression-level: 0

@@ -40,6 +40,8 @@ util.workspace = true
 workspace.workspace = true
 worktree.workspace = true
 zed_actions.workspace = true
+aaykra_actions.workspace = true
+i18n.workspace = true
 
 [dev-dependencies]
 buffer_diff.workspace = true

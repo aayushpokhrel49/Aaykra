@@ -17,6 +17,7 @@ doctest = false
 component.workspace = true
 gpui.workspace = true
 ui.workspace = true
+i18n.workspace = true
 
 [features]
 default = []

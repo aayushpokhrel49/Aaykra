@@ -74,6 +74,8 @@ workspace.workspace = true
 git_ui_core.workspace = true
 zed_actions.workspace = true
 ztracing.workspace = true
+aaykra_actions.workspace = true
+i18n.workspace = true
 
 [dev-dependencies]
 ctor.workspace = true
